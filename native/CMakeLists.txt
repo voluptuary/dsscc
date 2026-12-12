@@ -20,6 +20,10 @@ add_library(dsscc_core STATIC
   src/sd_scan.c
 )
 target_include_directories(dsscc_core PUBLIC include PRIVATE src)
+if(MSVC)
+  # Sources and tests contain UTF-8 literals; read them as UTF-8, not ANSI.
+  target_compile_options(dsscc_core PRIVATE /utf-8)
+endif()
 
 find_package(Threads REQUIRED)
 target_link_libraries(dsscc_core PUBLIC Threads::Threads)
