@@ -5,6 +5,7 @@
 
 #include "dsscc/bmp.h"
 #include "dsscc/hash.h"
+#include "dsscc/image_ops.h"
 #include "dsscc/json.h"
 #include "dsscc/matching.h"
 
@@ -262,6 +263,79 @@ static void test_hash(void) {
     CHECK(part == 0xCBF43926u);
 }
 
+static DssccPixels solid_image(uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    DssccPixels image;
+    image.width = w;
+    image.height = h;
+    image.has_alpha = a < 255;
+    image.rgba = malloc((size_t)w * h * 4);
+    for (size_t i = 0; i < (size_t)w * h; i++) {
+        image.rgba[i * 4] = r;
+        image.rgba[i * 4 + 1] = g;
+        image.rgba[i * 4 + 2] = b;
+        image.rgba[i * 4 + 3] = a;
+    }
+    return image;
+}
+
+static const uint8_t *px(const DssccPixels *image, uint32_t x, uint32_t y) {
+    return image->rgba + ((size_t)y * image->width + x) * 4;
+}
+
+static void test_image_ops(void) {
+    DssccPixels out;
+    /* Solid resize stays exact. */
+    DssccPixels src = solid_image(200, 200, 40, 120, 200, 255);
+    CHECK(dsscc_resize_bilinear(&src, 80, 80, &out) == 0);
+    CHECK(px(&out, 0, 0)[0] == 40 && px(&out, 79, 79)[2] == 200);
+    dsscc_pixels_free(&out);
+    /* Identity resize is a copy. */
+    CHECK(dsscc_resize_bilinear(&src, 200, 200, &out) == 0);
+    CHECK(memcmp(out.rgba, src.rgba, 200u * 200u * 4) == 0);
+    dsscc_pixels_free(&out);
+    dsscc_pixels_free(&src);
+
+    /* Portrait fit: transparent side padding, opaque center. */
+    DssccPixels portrait = solid_image(100, 300, 30, 200, 60, 255);
+    CHECK(dsscc_should_fit_art(100, 300, 80, 80) == 1);
+    CHECK(dsscc_should_fit_art(200, 200, 80, 80) == 0);
+    CHECK(dsscc_fit_to_canvas(&portrait, 80, 80, 1.0, 0.0, 0.0, &out) == 0);
+    CHECK(px(&out, 0, 0)[3] == 0);
+    CHECK(px(&out, 40, 40)[0] == 30 && px(&out, 40, 40)[3] == 255);
+    dsscc_pixels_free(&out);
+    dsscc_pixels_free(&portrait);
+
+    /* Near-black opaque art is lifted in fit output. */
+    DssccPixels dark = solid_image(100, 300, 3, 3, 3, 255);
+    CHECK(dsscc_fit_to_canvas(&dark, 80, 80, 1.0, 0.0, 0.0, &out) == 0);
+    CHECK(px(&out, 40, 40)[0] == 8 && px(&out, 40, 40)[1] == 8);
+    dsscc_pixels_free(&out);
+    dsscc_pixels_free(&dark);
+
+    /* Cover crop dimensions and solid color. */
+    DssccPixels wide = solid_image(400, 100, 10, 20, 30, 255);
+    CHECK(dsscc_crop_cover(&wide, 120, 80, 1.0, 0.0, 0.0, &out) == 0);
+    CHECK(out.width == 120 && out.height == 80);
+    CHECK(px(&out, 60, 40)[1] == 20);
+    dsscc_pixels_free(&out);
+    dsscc_pixels_free(&wide);
+
+    /* Prepare contain: opaque pad for opaque source, transparent for alpha. */
+    DssccPixels opaque = solid_image(100, 300, 90, 80, 70, 255);
+    CHECK(dsscc_prepare_image(&opaque, 80, 80, 1, 0.5, 0.5, &out) == 0);
+    CHECK(px(&out, 0, 0)[0] == 0 && px(&out, 0, 0)[3] == 255);
+    dsscc_pixels_free(&out);
+    dsscc_pixels_free(&opaque);
+
+    DssccPixels alpha = solid_image(100, 300, 90, 80, 70, 200);
+    alpha.has_alpha = 1;
+    CHECK(dsscc_prepare_image(&alpha, 80, 80, 1, 0.5, 0.5, &out) == 0);
+    CHECK(px(&out, 0, 0)[3] == 0);
+    CHECK(px(&out, 40, 40)[3] == 200);
+    dsscc_pixels_free(&out);
+    dsscc_pixels_free(&alpha);
+}
+
 int main(void) {
     test_clean_title();
     test_strip_nointro();
@@ -273,6 +347,7 @@ int main(void) {
     test_bmp();
     test_json();
     test_hash();
+    test_image_ops();
     if (failures) {
         fprintf(stderr, "%d of %d checks FAILED\n", failures, checks);
         return 1;
