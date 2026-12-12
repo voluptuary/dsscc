@@ -1,7 +1,10 @@
 /* DS Style Card Companion — native Win32 GUI. */
 #include <windows.h>
+#include <windowsx.h>
 #include <commctrl.h>
 #include <direct.h>
+#include <shellapi.h>
+#include <dwmapi.h>
 #include <shobjidl.h>
 
 #include <ctype.h>
@@ -32,6 +35,34 @@
 #define WM_APP_PROMPT      (WM_APP + 105)
 #define WM_APP_STATUS      (WM_APP + 106)
 #define WM_APP_ESV_DONE    (WM_APP + 107)
+#define WM_APP_BUILD_PREVIEW_DONE (WM_APP + 108)
+
+#define APP_VERSION_STR "2.0.10"
+#define IDI_APPICON 1001
+#define IDR_LOGO_PNG 201
+
+/* Dark palette mirroring the Python app's ttk clam theme. */
+#define THEME_BASE     RGB(13, 22, 36)    /* #0d1624 window/header/footer */
+#define THEME_SURFACE  RGB(21, 34, 53)    /* #152235 panels, selected tab */
+#define THEME_CONTROL  RGB(32, 49, 74)    /* #20314a buttons */
+#define THEME_FIELD    RGB(16, 26, 41)    /* #101a29 entries/lists/preview */
+#define THEME_TEXT     RGB(244, 248, 252) /* #f4f8fc */
+#define THEME_TEXTMAIN RGB(255, 255, 255)
+#define THEME_TEXTFIELD RGB(237, 244, 251) /* #edf4fb */
+#define THEME_MUTED    RGB(174, 191, 210) /* #aebfd2 */
+#define THEME_SUB      RGB(184, 199, 216) /* #b8c7d8 */
+#define THEME_VERSION  RGB(44, 64, 95)    /* #2c405f */
+#define THEME_TABFG    RGB(143, 161, 181) /* #8fa1b5 */
+#define THEME_DISABLED RGB(113, 129, 150) /* #718196 */
+#define THEME_ACCENT   RGB(42, 92, 170)   /* #2a5caa */
+#define THEME_ACCENT_HOT RGB(50, 105, 191)  /* #3269bf */
+#define THEME_ACCENT_PRESS RGB(36, 79, 148) /* #244f94 */
+#define THEME_HOVER    RGB(38, 58, 87)    /* #263a57 */
+#define THEME_PRESSED  RGB(28, 43, 65)    /* #1c2b41 */
+#define THEME_SELECTHDR RGB(38, 62, 93)   /* #263e5d */
+#ifndef SS_WORDBREAK
+#define SS_WORDBREAK 0x0010L
+#endif
 
 enum {
     IDC_TAB = 100,
@@ -65,6 +96,30 @@ enum {
     IDC_SET_SS_USERPASS, IDC_SET_IGDB_ID, IDC_SET_IGDB_SECRET, IDC_SET_IGDB_TOKEN,
     IDC_SET_LOCALPACK, IDC_SET_LOCALPACK_BROWSE, IDC_SET_LOCAL_PRIORITY,
     IDC_SET_SAVE, IDC_SET_TEST_TGDB, IDC_SET_TEST_SS, IDC_SET_TEST_IGDB,
+    /* GBA Pack (rebuilt layout) */
+    IDC_B_LOCALPACK_BTN, IDC_B_PREVIEW, IDC_B_PREVIEW_INFO,
+    IDC_B_ZOOM, IDC_B_MOVEX, IDC_B_MOVEY,
+    IDC_B_ZOOM_VAL, IDC_B_MOVEX_VAL, IDC_B_MOVEY_VAL,
+    IDC_B_REFRESH_PREVIEW, IDC_B_PROGRESSBAR, IDC_B_STATUSLBL, IDC_B_OUTPUTLBL,
+    IDC_B_LOADBAR, IDC_B_LOCALPACK_LABEL,
+    IDC_B_REGION_LIST, IDC_B_REGION_UP, IDC_B_REGION_DOWN, IDC_B_REGION_TOGGLE,
+    IDC_B_LEFTSCROLL,
+    /* Search (rebuilt layout) */
+    IDC_S_REGION_LIST, IDC_S_REGION_UP, IDC_S_REGION_DOWN, IDC_S_REGION_TOGGLE,
+    IDC_S_UNMATCHED, IDC_S_IMPORT_REPORT, IDC_S_CLEAR_UNMATCHED,
+    IDC_S_PREVIEW_INFO, IDC_S_ZOOM_VAL, IDC_S_MOVEX_VAL, IDC_S_MOVEY_VAL,
+    IDC_S_LEFTSCROLL, IDC_S_LOADBAR,
+    /* Custom Pack (rebuilt layout) */
+    IDC_C_ADD_ROMS, IDC_C_SET_IMAGE, IDC_C_CLEAR_ALL, IDC_C_APPLY_NAME,
+    IDC_C_PREVIEW, IDC_C_PREVIEW_INFO,
+    IDC_C_ZOOM, IDC_C_MOVEX, IDC_C_MOVEY,
+    IDC_C_ZOOM_VAL, IDC_C_MOVEX_VAL, IDC_C_MOVEY_VAL,
+    /* Exceptions */
+    IDC_X_REMOVE,
+    /* Settings (rebuilt layout) */
+    IDC_SET_SHOW_TGDB, IDC_SET_SHOW_IGDB_SECRET, IDC_SET_SHOW_SS_PASS,
+    IDC_SET_SHOW_SS_PASS2, IDC_SET_LINK_TGDB, IDC_SET_LINK_IGDB, IDC_SET_LINK_SS,
+    IDC_I_ZOOM_VAL, IDC_I_MOVEX_VAL, IDC_I_MOVEY_VAL,
 };
 
 /* ------------------------------------------------------------------ */
@@ -147,10 +202,66 @@ static char *get_text(HWND hwnd) {
     return utf8 ? utf8 : xstrdup("");
 }
 
+static HFONT g_theme_font_normal = NULL;
+static HFONT g_theme_font_bold = NULL;
+static HFONT g_theme_font_section = NULL;
+static HFONT g_theme_font_title = NULL;
+static HFONT g_theme_font_muted = NULL;
+static HFONT g_theme_font_small = NULL;
+
+/* Accent (primary action) buttons mirroring Python's Accent.TButton use. */
+static int theme_is_accent(int id) {
+    switch (id) {
+        case IDC_B_BUILD:
+        case IDC_S_SEARCH:
+        case IDC_C_SCAN:
+        case IDC_C_BUILD:
+        case IDC_E_TO_SAV:
+        case IDC_E_TO_ESV:
+        case IDC_I_EXPORT:
+        case IDC_SET_SAVE:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+/* The GBA pane ROM-region checkboxes keep their native look on purpose. */
+static int theme_keep_native_checkbox(int id) {
+    return id == IDC_B_REGION_USA || id == IDC_B_REGION_EU ||
+           id == IDC_B_REGION_JP || id == IDC_B_REGION_OTHER ||
+           id == IDC_B_EXC_ONLY;
+}
+
 static HWND make_control(const wchar_t *cls, const wchar_t *text, DWORD style,
                          int x, int y, int w, int h, HWND parent, int id) {
+    if (wcscmp(cls, L"BUTTON") == 0 &&
+        (style & BS_TYPEMASK) == BS_AUTOCHECKBOX &&
+        !theme_keep_native_checkbox(id)) {
+        style |= BS_OWNERDRAW;
+    }
     HWND hwnd = CreateWindowExW(0, cls, text, style, x, y, w, h, parent,
                                 (HMENU)(INT_PTR)id, GetModuleHandleW(NULL), NULL);
+    if (hwnd && g_theme_font_normal) {
+        SendMessageW(hwnd, WM_SETFONT, (WPARAM)g_theme_font_normal, TRUE);
+    }
+    if (hwnd && wcscmp(cls, L"LISTBOX") == 0) {
+        SetWindowTheme(hwnd, L"DarkMode_ItemsView", NULL);
+    }
+    if (hwnd && theme_keep_native_checkbox(id)) {
+        /* Kept as standard checkboxes, but rendered dark by the OS. */
+        SetWindowTheme(hwnd, L"DarkMode_Explorer", NULL);
+    }
+    if (hwnd && wcscmp(cls, L"COMBOBOX") == 0) {
+        SetWindowTheme(hwnd, L"DarkMode_CFD", NULL);
+    }
+    if (hwnd && wcscmp(cls, L"msctls_progress32") == 0) {
+        /* Unthemed so PBM_SETBKCOLOR/PBM_SETBARCOLOR are honored. */
+        SetWindowTheme(hwnd, L"", L"");
+    }
+    if (hwnd && wcscmp(cls, L"SCROLLBAR") == 0) {
+        SetWindowTheme(hwnd, L"DarkMode_Explorer", NULL);
+    }
     return hwnd;
 }
 
@@ -162,9 +273,33 @@ static HWND make_label(const char *utf8, int x, int y, int w, int h, HWND parent
     return hwnd;
 }
 
+/* Section heading (Python Section.TLabel: Segoe UI 12 bold, white). */
+static HWND make_heading(const char *utf8, int x, int y, int w, int h, HWND parent) {
+    HWND hwnd = make_label(utf8, x, y, w, h, parent, -1);
+    if (hwnd && g_theme_font_section) {
+        SendMessageW(hwnd, WM_SETFONT, (WPARAM)g_theme_font_section, TRUE);
+    }
+    return hwnd;
+}
+
+/* Muted helper text (Python Muted.TLabel). Distinct font handle lets the
+ * CTLCOLORSTATIC handler pick the muted foreground. */
+static HWND make_label_muted(const char *utf8, int x, int y, int w, int h, HWND parent, int id) {
+    wchar_t *wide = utf8_to_wide(utf8);
+    HWND hwnd = make_control(L"STATIC", wide ? wide : L"",
+                             WS_CHILD | WS_VISIBLE | SS_LEFT,
+                             x, y, w, h, parent, id);
+    free(wide);
+    if (hwnd && g_theme_font_muted) {
+        SendMessageW(hwnd, WM_SETFONT, (WPARAM)g_theme_font_muted, TRUE);
+    }
+    return hwnd;
+}
+
 static HWND make_button(const char *utf8, int x, int y, int w, int h, HWND parent, int id) {
     wchar_t *wide = utf8_to_wide(utf8);
-    HWND hwnd = make_control(L"BUTTON", wide ? wide : L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+    HWND hwnd = make_control(L"BUTTON", wide ? wide : L"",
+                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                              x, y, w, h, parent, id);
     free(wide);
     return hwnd;
@@ -338,6 +473,44 @@ typedef struct {
     DssccLocalPack *local_pack;
 
     int region_selected[4]; /* USA Europe Japan Other */
+    int region_order[4];    /* indices into USA/Europe/Japan/Other, priority order */
+    int region_enabled[4];
+    HWND gba_preview_info;
+    HWND gba_status_label;
+    HWND gba_output_label;
+    DssccPixels build_source;
+    int build_has_source;
+    DssccPixels custom_source;
+    int custom_has_source;
+    char **esv_files;
+    size_t esv_files_len;
+    char **sd_scan_games;
+    size_t sd_scan_games_len;
+    HWND settings_saved_label;
+    HWND custom_preview_info;
+    /* Search tab left-panel scrolling */
+    HWND *scroll_items;
+    RECT *scroll_orig;
+    size_t scroll_count;
+    int scroll_offset;
+    int scroll_max;
+    HWND scroll_bar;
+    /* GBA Pack tab left-panel scrolling */
+    HWND *gba_scroll_items;
+    RECT *gba_scroll_orig;
+    size_t gba_scroll_count;
+    int gba_scroll_offset;
+    int gba_scroll_max;
+    HWND gba_scroll_bar;
+    /* Unmatched SD-scan games queue */
+    struct SdGame { char *title; char *system; char *path; char *relative; } *sd_games;
+    size_t sd_games_len;
+    int sd_active_index;
+    char *sd_ctx_title;
+    char *sd_ctx_system;
+    char *sd_ctx_path;
+    char *sd_ctx_relative;
+    int cur_tab;
 
     /* Search */
     DssccProviderResults search_results;
@@ -370,6 +543,26 @@ typedef struct {
     /* ESV conversion */
     int esv_running;
 
+    /* Theme (mirrors the Python ttk clam palette) */
+    HFONT font_normal;
+    HFONT font_bold;
+    HFONT font_section;
+    HFONT font_title;
+    HFONT font_muted;
+    HBRUSH brush_base;
+    HBRUSH brush_surface;
+    HBRUSH brush_control;
+    HBRUSH brush_field;
+    HBITMAP logo_bitmap;
+    HWND hdr_title;
+    HWND hdr_subtitle;
+    HWND hdr_version;
+    HWND hdr_version2;
+    int pane_y;
+    int pane_h;
+    int tabs_top;
+    int tab_header_h;
+
     /* Scan prompt synchronization */
     HANDLE prompt_event;
     int prompt_answer;
@@ -388,16 +581,11 @@ static int app_region_allowed(void *ctx, const char *title) {
     dsscc_title_regions(title, &regions);
     static const char *const names[] = {"USA", "Europe", "Japan", "Other"};
     int allowed = 0;
-    int any_selected = app->region_selected[0] || app->region_selected[1] ||
-                       app->region_selected[2] || app->region_selected[3];
+    int any_selected = app->region_enabled[0] || app->region_enabled[1] ||
+                       app->region_enabled[2] || app->region_enabled[3];
     if (!any_selected) allowed = 1;
     for (int i = 0; i < 4 && !allowed; i++) {
-        if (app->region_selected[i] && dsscc_strset_contains(&regions, names[i])) allowed = 1;
-    }
-    /* Untouched default (no checkbox state read yet) allows everything. */
-    if (!app->region_selected[0] && !app->region_selected[1] &&
-        !app->region_selected[2] && !app->region_selected[3]) {
-        allowed = 1;
+        if (app->region_enabled[i] && dsscc_strset_contains(&regions, names[i])) allowed = 1;
     }
     dsscc_strset_free(&regions);
     return allowed;
@@ -405,14 +593,17 @@ static int app_region_allowed(void *ctx, const char *title) {
 
 static int app_region_priority(void *ctx, const char *title) {
     App *app = (App *)ctx;
-    (void)app;
     DssccStrSet regions;
     dsscc_strset_init(&regions);
     dsscc_title_regions(title, &regions);
     static const char *const names[] = {"USA", "Europe", "Japan", "Other"};
     int priority = 99;
-    for (int i = 0; i < 4; i++) {
-        if (dsscc_strset_contains(&regions, names[i])) { priority = i; break; }
+    for (int pos = 0; pos < 4; pos++) {
+        int idx = app->region_order[pos];
+        if (idx >= 0 && idx < 4 && dsscc_strset_contains(&regions, names[idx])) {
+            priority = pos;
+            break;
+        }
     }
     dsscc_strset_free(&regions);
     return priority;
@@ -603,6 +794,45 @@ static void load_settings(void) {
             entry->crop_json = crop_json_of(item);
         }
     }
+    /* Region priority order/enabled (shared with the Python settings file). */
+    {
+        static const char *const names[4] = {"USA", "Europe", "Japan", "Other"};
+        const DssccJson *order = dsscc_json_get(root, "region_order");
+        if (order && order->type == DSSCC_JSON_ARRAY && order->len > 0) {
+            int next[4];
+            int count = 0;
+            for (size_t i = 0; i < order->len && count < 4; i++) {
+                const DssccJson *item = order->items[i];
+                if (!item || item->type != DSSCC_JSON_STRING || !item->string) continue;
+                for (int r = 0; r < 4; r++) {
+                    if (strcmp(item->string, names[r]) != 0) continue;
+                    int dup = 0;
+                    for (int k = 0; k < count; k++) if (next[k] == r) dup = 1;
+                    if (!dup) next[count++] = r;
+                    break;
+                }
+            }
+            if (count > 0) {
+                int pos = 0;
+                for (int k = 0; k < count; k++) g_app.region_order[pos++] = next[k];
+                for (int r = 0; r < 4; r++) {
+                    int dup = 0;
+                    for (int k = 0; k < count; k++) if (next[k] == r) dup = 1;
+                    if (!dup) g_app.region_order[pos++] = r;
+                }
+            }
+        }
+        const DssccJson *enabled = dsscc_json_get(root, "region_enabled");
+        if (!enabled || enabled->type != DSSCC_JSON_OBJECT)
+            enabled = dsscc_json_get(root, "rom_region_enabled");
+        if (enabled && enabled->type == DSSCC_JSON_OBJECT) {
+            for (int r = 0; r < 4; r++) {
+                const DssccJson *value = dsscc_json_get(enabled, names[r]);
+                if (value && value->type == DSSCC_JSON_BOOL)
+                    g_app.region_enabled[r] = value->boolean ? 1 : 0;
+            }
+        }
+    }
     providers_sync_credentials();
 }
 
@@ -669,6 +899,42 @@ static int save_settings(void) {
         }
         dsscc_json_object_set(root, "exceptions", exceptions);
     }
+    {
+        /* Region priority order/enabled, mirroring the Python settings keys. */
+        static const char *const names[4] = {"USA", "Europe", "Japan", "Other"};
+        DssccJson *order = dsscc_json_new(DSSCC_JSON_ARRAY);
+        if (order) {
+            for (int pos = 0; pos < 4; pos++) {
+                int idx = g_app.region_order[pos];
+                if (idx < 0 || idx > 3) idx = pos;
+                dsscc_json_array_push(order, dsscc_json_new_string(names[idx]));
+            }
+            dsscc_json_object_set(root, "region_order", order);
+        }
+        DssccJson *enabled = dsscc_json_new(DSSCC_JSON_OBJECT);
+        DssccJson *rom_enabled = dsscc_json_new(DSSCC_JSON_OBJECT);
+        if (enabled) {
+            for (int r = 0; r < 4; r++)
+                dsscc_json_object_set(enabled, names[r],
+                                      dsscc_json_new_bool(g_app.region_enabled[r] != 0));
+            dsscc_json_object_set(root, "region_enabled", enabled);
+        }
+        if (rom_enabled) {
+            for (int r = 0; r < 4; r++)
+                dsscc_json_object_set(rom_enabled, names[r],
+                                      dsscc_json_new_bool(g_app.region_enabled[r] != 0));
+            dsscc_json_object_set(root, "rom_region_enabled", rom_enabled);
+        }
+    }
+    {
+        HWND layout_combo = GetDlgItem(g_app.panes[2], IDC_C_LAYOUT);
+        if (layout_combo) {
+            char *layout = combo_text(layout_combo);
+            dsscc_json_object_set(root, "custom_output_layout",
+                                  dsscc_json_new_string(layout ? layout : "Mirrored"));
+            free(layout);
+        }
+    }
     char *text = dsscc_json_stringify(root);
     int result = -1;
     if (text) {
@@ -715,14 +981,42 @@ static HBITMAP bitmap_from_pixels(const DssccPixels *pixels) {
     return bitmap;
 }
 
-static void draw_preview(HWND hwnd, DRAWITEMSTRUCT *draw, HBITMAP bitmap) {
+static void draw_preview_ex(HWND hwnd, DRAWITEMSTRUCT *draw, HBITMAP bitmap,
+                            const wchar_t *placeholder) {
     (void)hwnd;
     HDC dc = draw->hDC;
     RECT rect = draw->rcItem;
-    HBRUSH bg = CreateSolidBrush(RGB(16, 24, 41));
+    HBRUSH bg = CreateSolidBrush(THEME_FIELD);
     FillRect(dc, &rect, bg);
     DeleteObject(bg);
-    if (!bitmap) return;
+    if (!bitmap) {
+        if (placeholder) {
+            HFONT old_font = (HFONT)SelectObject(dc, g_theme_font_normal);
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, THEME_MUTED);
+            int lines = 1;
+            for (const wchar_t *p = placeholder; *p; p++) if (*p == L'\n') lines++;
+            TEXTMETRICW tm;
+            GetTextMetricsW(dc, &tm);
+            int y = (rect.top + rect.bottom - lines * tm.tmHeight) / 2;
+            const wchar_t *start = placeholder;
+            while (1) {
+                const wchar_t *nl = wcschr(start, L'\n');
+                size_t len = nl ? (size_t)(nl - start) : wcslen(start);
+                wchar_t line[128];
+                if (len >= 127) len = 127;
+                memcpy(line, start, len * sizeof(wchar_t));
+                line[len] = L'\0';
+                RECT lr = {rect.left, y, rect.right, y + tm.tmHeight};
+                DrawTextW(dc, line, -1, &lr, DT_CENTER | DT_TOP | DT_SINGLELINE);
+                y += tm.tmHeight;
+                if (!nl) break;
+                start = nl + 1;
+            }
+            SelectObject(dc, old_font);
+        }
+        return;
+    }
     BITMAP bmp_info;
     GetObjectW(bitmap, sizeof(bmp_info), &bmp_info);
     int dst_w = rect.right - rect.left;
@@ -742,15 +1036,205 @@ static void draw_preview(HWND hwnd, DRAWITEMSTRUCT *draw, HBITMAP bitmap) {
     DeleteDC(mem);
 }
 
+static void draw_preview(HWND hwnd, DRAWITEMSTRUCT *draw, HBITMAP bitmap) {
+    draw_preview_ex(hwnd, draw, bitmap, NULL);
+}
+
 /* Renders the current search source (if any) into the preview control. */
 static HBITMAP g_search_bitmap = NULL;
 static HBITMAP g_converter_bitmap = NULL;
+static HBITMAP g_build_bitmap = NULL;
+static HBITMAP g_custom_bitmap = NULL;
+static int *listview_selected_data(HWND list, size_t *count_out);
+
+static void update_slider_value_labels(HWND pane, int zoom_id, int zoom_val_id,
+                                       int move_x_id, int move_x_val_id,
+                                       int move_y_id, int move_y_val_id);
+static char *current_crop_json(HWND pane, int zoom_id, int move_x_id, int move_y_id);
+
+static void refresh_build_preview(void);
+static void refresh_custom_preview(void);
+static void on_custom_selection_changed(void);
+static int g_custom_refreshing = 0;
+static int run_provider_search(const char *provider, const char *query,
+                               const char *system, const char *source,
+                               int max_results, DssccProviderResults *out);
+static void gallery_clear(void);
+static void sd_games_populate_combo(void);
+static void sd_games_clear_ctx(void);
+static HBRUSH theme_ctlcolor_static(HWND top_parent, HDC dc, HWND ctl);
+static HWND make_listview(HWND parent, int id, int x, int y, int w, int h,
+                          const char *const *titles, const int *widths, int column_count);
+static int *listview_selected_data(HWND list, size_t *count_out);
+static void listview_stretch_last_column(HWND list);
+static void listview_set_text(HWND list, int row, int col, const char *utf8);
+
+static void refresh_custom_preview(void) {
+    HWND pane = g_app.panes[2];
+    if (!pane) return;
+    update_slider_value_labels(pane, IDC_C_ZOOM, IDC_C_ZOOM_VAL,
+                               IDC_C_MOVEX, IDC_C_MOVEX_VAL,
+                               IDC_C_MOVEY, IDC_C_MOVEY_VAL);
+    HWND preview = GetDlgItem(pane, IDC_C_PREVIEW);
+    HWND list = GetDlgItem(pane, IDC_C_LIST);
+    size_t sel_count = 0;
+    int *selected = list ? listview_selected_data(list, &sel_count) : NULL;
+    if (g_custom_bitmap) { DeleteObject(g_custom_bitmap); g_custom_bitmap = NULL; }
+    dsscc_pixels_free(&g_app.custom_source);
+    g_app.custom_has_source = 0;
+    if (sel_count == 0 || !selected) {
+        free(selected);
+        if (g_app.custom_preview_info) {
+            set_text(g_app.custom_preview_info, "Select an entry to preview its image.");
+        }
+        if (preview) InvalidateRect(preview, NULL, TRUE);
+        return;
+    }
+    int entry_index = selected[0];
+    {
+        char *crop = current_crop_json(pane, IDC_C_ZOOM, IDC_C_MOVEX, IDC_C_MOVEY);
+        for (size_t si = 0; si < sel_count; si++) {
+            int ei = selected[si];
+            if (ei >= 0 && (size_t)ei < g_app.customs_len) {
+                free(g_app.customs[ei].crop_json);
+                g_app.customs[ei].crop_json = xstrdup(crop ? crop : "null");
+            }
+        }
+        free(crop);
+    }
+    free(selected);
+    if (entry_index < 0 || (size_t)entry_index >= g_app.customs_len) return;
+    CustomEntry *entry = &g_app.customs[entry_index];
+    if (!entry->image_path || !entry->image_path[0]) {
+        char info[700];
+        snprintf(info, sizeof(info), "%s.bmp — no image set",
+                 entry->new_code ? entry->new_code : "");
+        if (g_app.custom_preview_info) set_text(g_app.custom_preview_info, info);
+        if (preview) InvalidateRect(preview, NULL, TRUE);
+        return;
+    }
+    uint8_t *data = NULL;
+    size_t len = 0;
+    char err[256];
+    if (dsscc_read_bounded_file(entry->image_path, 64 * 1024 * 1024, "The image",
+                                &data, &len, err, sizeof(err)) != 0 ||
+        dsscc_wic_decode(data, len, &g_app.custom_source) != 0) {
+        free(data);
+        char info[1200];
+        snprintf(info, sizeof(info), "Could not preview image: %s", entry->image_path);
+        if (g_app.custom_preview_info) set_text(g_app.custom_preview_info, info);
+        if (preview) InvalidateRect(preview, NULL, TRUE);
+        return;
+    }
+    free(data);
+    g_app.custom_has_source = 1;
+    uint32_t tw = 80, th = 80;
+    if (entry->size && strcmp(entry->size, "120x80") == 0) { tw = 120; th = 80; }
+    HWND zoom_h = GetDlgItem(pane, IDC_C_ZOOM);
+    HWND move_x_h = GetDlgItem(pane, IDC_C_MOVEX);
+    HWND move_y_h = GetDlgItem(pane, IDC_C_MOVEY);
+    double zoom = zoom_h ? (double)SendMessageW(zoom_h, TBM_GETPOS, 0, 0) / 100.0 : 1.0;
+    double mx = move_x_h ? (double)((int)SendMessageW(move_x_h, TBM_GETPOS, 0, 0) - 100) : 0.0;
+    double my = move_y_h ? (double)((int)SendMessageW(move_y_h, TBM_GETPOS, 0, 0) - 100) : 0.0;
+    DssccPixels thumb;
+    memset(&thumb, 0, sizeof(thumb));
+    if (dsscc_crop_image(&g_app.custom_source, tw, th, zoom, mx, my, &thumb) == 0) {
+        g_custom_bitmap = bitmap_from_pixels(&thumb);
+        dsscc_pixels_free(&thumb);
+    }
+    {
+        char info[1100];
+        const char *folder = tw == 120 ? "IMGS" : "IMGS2";
+        char *layout = combo_text(GetDlgItem(pane, IDC_C_LAYOUT));
+        if (layout && strcmp(layout, "Mirrored") == 0 && entry->relative && entry->relative[0]) {
+            char rel_bmp[900];
+            snprintf(rel_bmp, sizeof(rel_bmp), "%s", entry->relative);
+            char *dot = strrchr(rel_bmp, '.');
+            char *slash = strrchr(rel_bmp, '/');
+            if (dot && (!slash || dot > slash)) strcpy(dot, ".bmp");
+            else strncat(rel_bmp, ".bmp", sizeof(rel_bmp) - strlen(rel_bmp) - 1);
+            snprintf(info, sizeof(info), "%s/%s (%s)", folder, rel_bmp,
+                     entry->size ? entry->size : "80x80");
+        } else {
+            snprintf(info, sizeof(info), "%s/CUSTOM/%s.bmp (%s)", folder,
+                     entry->new_code ? entry->new_code : "",
+                     entry->size ? entry->size : "80x80");
+        }
+        free(layout);
+        if (g_app.custom_preview_info) set_text(g_app.custom_preview_info, info);
+    }
+    if (preview) InvalidateRect(preview, NULL, TRUE);
+}
+
+static void on_custom_selection_changed(void) {
+    if (g_custom_refreshing) return;
+    HWND pane = g_app.panes[2];
+    HWND list = GetDlgItem(pane, IDC_C_LIST);
+    if (!list) return;
+    size_t count = 0;
+    int *selected = listview_selected_data(list, &count);
+    if (count == 1 && selected && selected[0] >= 0 &&
+        (size_t)selected[0] < g_app.customs_len) {
+        CustomEntry *entry = &g_app.customs[selected[0]];
+        HWND size_combo = GetDlgItem(pane, IDC_C_SIZE);
+        if (size_combo && entry->size) {
+            wchar_t *wide = utf8_to_wide(entry->size);
+            if (wide) {
+                LRESULT found = SendMessageW(size_combo, CB_FINDSTRINGEXACT,
+                                             (WPARAM)-1, (LPARAM)wide);
+                if (found != CB_ERR) SendMessageW(size_combo, CB_SETCURSEL, (WPARAM)found, 0);
+                free(wide);
+            }
+        }
+        double zoom = 1.0, cx = 0.0, cy = 0.0;
+        if (entry->crop_json && strcmp(entry->crop_json, "null") != 0) {
+            DssccJson *crop = NULL;
+            if (dsscc_json_parse(entry->crop_json, strlen(entry->crop_json), &crop, NULL, 0) == 0 && crop) {
+                const DssccJson *node;
+                node = dsscc_json_get(crop, "zoom");
+                if (node && node->type == DSSCC_JSON_NUMBER) zoom = node->number;
+                node = dsscc_json_get(crop, "x");
+                if (node && node->type == DSSCC_JSON_NUMBER) cx = node->number;
+                node = dsscc_json_get(crop, "y");
+                if (node && node->type == DSSCC_JSON_NUMBER) cy = node->number;
+                dsscc_json_free(crop);
+            }
+        }
+        HWND zoom_h = GetDlgItem(pane, IDC_C_ZOOM);
+        HWND move_x_h = GetDlgItem(pane, IDC_C_MOVEX);
+        HWND move_y_h = GetDlgItem(pane, IDC_C_MOVEY);
+        if (zoom_h) SendMessageW(zoom_h, TBM_SETPOS, TRUE, (int)(zoom * 100.0));
+        if (move_x_h) SendMessageW(move_x_h, TBM_SETPOS, TRUE, (int)(cx + 100.0));
+        if (move_y_h) SendMessageW(move_y_h, TBM_SETPOS, TRUE, (int)(cy + 100.0));
+        HWND name_edit = GetDlgItem(pane, IDC_C_NAME);
+        if (name_edit) set_text(name_edit, entry->new_code ? entry->new_code : "");
+    } else if (count == 0) {
+        HWND zoom_h = GetDlgItem(pane, IDC_C_ZOOM);
+        HWND move_x_h = GetDlgItem(pane, IDC_C_MOVEX);
+        HWND move_y_h = GetDlgItem(pane, IDC_C_MOVEY);
+        if (zoom_h) SendMessageW(zoom_h, TBM_SETPOS, TRUE, 100);
+        if (move_x_h) SendMessageW(move_x_h, TBM_SETPOS, TRUE, 100);
+        if (move_y_h) SendMessageW(move_y_h, TBM_SETPOS, TRUE, 100);
+    }
+    free(selected);
+    refresh_custom_preview();
+}
+
+
+static HBITMAP *g_gallery_bitmaps = NULL;
+static size_t g_gallery_count = 0;
+static int g_build_preview_generation = 0;
 
 static void refresh_search_preview(void) {
     HWND preview = GetDlgItem(g_app.panes[1], IDC_S_PREVIEW);
     if (!preview) return;
+    update_slider_value_labels(g_app.panes[1], IDC_S_ZOOM, IDC_S_ZOOM_VAL,
+                               IDC_S_MOVEX, IDC_S_MOVEX_VAL,
+                               IDC_S_MOVEY, IDC_S_MOVEY_VAL);
     if (g_search_bitmap) { DeleteObject(g_search_bitmap); g_search_bitmap = NULL; }
     if (!g_app.search_has_source) {
+        HWND info = GetDlgItem(g_app.panes[1], IDC_S_PREVIEW_INFO);
+        if (info) set_text(info, "");
         InvalidateRect(preview, NULL, TRUE);
         return;
     }
@@ -770,12 +1254,31 @@ static void refresh_search_preview(void) {
         g_search_bitmap = bitmap_from_pixels(&thumb);
         dsscc_pixels_free(&thumb);
     }
+    {
+        HWND info = GetDlgItem(g_app.panes[1], IDC_S_PREVIEW_INFO);
+        HWND results = GetDlgItem(g_app.panes[1], IDC_S_RESULTS);
+        LRESULT sel = results ? SendMessageW(results, LB_GETCURSEL, 0, 0) : LB_ERR;
+        if (info && sel != LB_ERR && (size_t)sel < g_app.search_results.len) {
+            DssccProviderResult *item = &g_app.search_results.items[sel];
+            char info_text[512];
+            char *size_now = combo_text(GetDlgItem(g_app.panes[1], IDC_S_SIZE));
+            snprintf(info_text, sizeof(info_text), "%s - %s - %s",
+                     item->provider ? item->provider : "",
+                     item->label ? item->label : "",
+                     size_now && size_now[0] ? size_now : "80x80");
+            free(size_now);
+            set_text(info, info_text);
+        }
+    }
     InvalidateRect(preview, NULL, TRUE);
 }
 
 static void refresh_converter_preview(void) {
     HWND preview = GetDlgItem(g_app.panes[5], IDC_I_PREVIEW);
     if (!preview) return;
+    update_slider_value_labels(g_app.panes[5], IDC_I_ZOOM, IDC_I_ZOOM_VAL,
+                               IDC_I_MOVEX, IDC_I_MOVEX_VAL,
+                               IDC_I_MOVEY, IDC_I_MOVEY_VAL);
     if (g_converter_bitmap) { DeleteObject(g_converter_bitmap); g_converter_bitmap = NULL; }
     if (!g_app.converter_has_source) {
         InvalidateRect(preview, NULL, TRUE);
@@ -798,6 +1301,154 @@ static void refresh_converter_preview(void) {
         dsscc_pixels_free(&thumb);
     }
     InvalidateRect(preview, NULL, TRUE);
+}
+
+/* ------------------------------------------------------------------ */
+/* GBA pack build preview (sample artwork per enabled region)          */
+/* ------------------------------------------------------------------ */
+
+static void update_slider_value_labels(HWND pane, int zoom_id, int zoom_val_id,
+                                       int move_x_id, int move_x_val_id,
+                                       int move_y_id, int move_y_val_id) {
+    struct { int slider; int label; int is_zoom; } rows[] = {
+        {zoom_id, zoom_val_id, 1},
+        {move_x_id, move_x_val_id, 0},
+        {move_y_id, move_y_val_id, 0},
+    };
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        HWND slider = GetDlgItem(pane, rows[i].slider);
+        HWND label = GetDlgItem(pane, rows[i].label);
+        if (!slider || !label) continue;
+        int pos = (int)SendMessageW(slider, TBM_GETPOS, 0, 0);
+        char text[32];
+        if (rows[i].is_zoom) snprintf(text, sizeof(text), "%.2f", pos / 100.0);
+        else snprintf(text, sizeof(text), "%d", pos - 100);
+        set_text(label, text);
+    }
+}
+
+static void refresh_build_preview(void) {
+    HWND pane = g_app.panes[0];
+    if (!pane) return;
+    update_slider_value_labels(pane, IDC_B_ZOOM, IDC_B_ZOOM_VAL,
+                               IDC_B_MOVEX, IDC_B_MOVEX_VAL,
+                               IDC_B_MOVEY, IDC_B_MOVEY_VAL);
+    HWND preview = GetDlgItem(pane, IDC_B_PREVIEW);
+    if (!preview) return;
+    if (g_build_bitmap) { DeleteObject(g_build_bitmap); g_build_bitmap = NULL; }
+    if (g_app.build_has_source) {
+        char *size_text = combo_text(GetDlgItem(pane, IDC_B_SIZE));
+        uint32_t tw = 80, th = 80;
+        if (size_text && strcmp(size_text, "120x80") == 0) { tw = 120; th = 80; }
+        free(size_text);
+        HWND zoom_h = GetDlgItem(pane, IDC_B_ZOOM);
+        HWND move_x_h = GetDlgItem(pane, IDC_B_MOVEX);
+        HWND move_y_h = GetDlgItem(pane, IDC_B_MOVEY);
+        double zoom = zoom_h ? (double)SendMessageW(zoom_h, TBM_GETPOS, 0, 0) / 100.0 : 1.0;
+        double mx = move_x_h ? (double)((int)SendMessageW(move_x_h, TBM_GETPOS, 0, 0) - 100) : 0.0;
+        double my = move_y_h ? (double)((int)SendMessageW(move_y_h, TBM_GETPOS, 0, 0) - 100) : 0.0;
+        DssccPixels thumb;
+        memset(&thumb, 0, sizeof(thumb));
+        if (dsscc_crop_image(&g_app.build_source, tw, th, zoom, mx, my, &thumb) == 0) {
+            g_build_bitmap = bitmap_from_pixels(&thumb);
+            dsscc_pixels_free(&thumb);
+        }
+    }
+    InvalidateRect(preview, NULL, TRUE);
+}
+
+typedef struct {
+    int generation;
+    char *provider;
+    char *folder;
+    char *label;
+    DssccPixels *pixels;
+} BuildPreviewJob;
+
+static DWORD WINAPI build_preview_thread(LPVOID param) {
+    BuildPreviewJob *job = (BuildPreviewJob *)param;
+    static const char *const samples[4][4] = {
+        {"Mario Kart - Super Circuit", NULL, NULL},
+        {"Mario Kart - Super Circuit", NULL, NULL},
+        {"Mario Kart Advance", "Pokemon Pinball - Ruby & Sapphire", NULL},
+        {"Mario Golf - Advance Tour (Australia)", "Billy Hatcher Hyper Shoot (World)",
+         "Chaoji Maliou 2"},
+    };
+    const char *queries[16];
+    size_t query_count = 0;
+    for (int pos = 0; pos < 4; pos++) {
+        int idx = g_app.region_order[pos];
+        if (idx < 0 || idx > 3 || !g_app.region_enabled[idx]) continue;
+        for (int s = 0; samples[idx][s]; s++) {
+            const char *q = samples[idx][s];
+            int dup = 0;
+            for (size_t k = 0; k < query_count; k++) if (strcmp(queries[k], q) == 0) dup = 1;
+            if (!dup && query_count < 16) queries[query_count++] = q;
+        }
+    }
+    if (query_count == 0) queries[query_count++] = "Mario Kart - Super Circuit";
+    for (size_t qi = 0; qi < query_count && !job->pixels; qi++) {
+        DssccProviderResults results;
+        memset(&results, 0, sizeof(results));
+        int rc = run_provider_search(job->provider, queries[qi], "Game Boy Advance",
+                                     job->folder, 1, &results);
+        if (rc == 0 && results.len > 0) {
+            DssccPixels *pixels = calloc(1, sizeof(DssccPixels));
+            if (pixels && dsscc_wic_decode(results.items[0].image_data,
+                                           results.items[0].image_len, pixels) == 0) {
+                job->pixels = pixels;
+                job->label = xstrdup(results.items[0].label ? results.items[0].label : "");
+            } else {
+                free(pixels);
+            }
+        }
+        dsscc_provider_results_free(&results);
+    }
+    PostMessageW(g_app.main, WM_APP_BUILD_PREVIEW_DONE, 0, (LPARAM)job);
+    return 0;
+}
+
+static void start_build_preview(void) {
+    HWND pane = g_app.panes[0];
+    if (!pane) return;
+    int any_enabled = g_app.region_enabled[0] || g_app.region_enabled[1] ||
+                      g_app.region_enabled[2] || g_app.region_enabled[3];
+    if (!any_enabled) {
+        if (g_app.gba_preview_info) {
+            set_text(g_app.gba_preview_info,
+                     "Select at least one region to load the build preview.");
+        }
+        set_text(g_app.status, "No game regions are enabled.");
+        return;
+    }
+    BuildPreviewJob *job = calloc(1, sizeof(BuildPreviewJob));
+    if (!job) return;
+    job->generation = ++g_build_preview_generation;
+    job->provider = combo_text(GetDlgItem(pane, IDC_B_PROVIDER));
+    char *source_label = combo_text(GetDlgItem(pane, IDC_B_SOURCE));
+    job->folder = xstrdup(source_label && strcmp(source_label, "Gameplay Screenshot") == 0
+                              ? "Named_Snaps"
+                              : (source_label && strcmp(source_label, "Title Screen") == 0
+                                     ? "Named_Titles" : "Named_Boxarts"));
+    free(source_label);
+    HWND loading = GetDlgItem(pane, IDC_B_LOADBAR);
+    if (loading) {
+        ShowWindow(loading, SW_SHOW);
+        SendMessageW(loading, PBM_SETMARQUEE, TRUE, 50);
+    }
+    if (g_app.gba_preview_info) {
+        set_text(g_app.gba_preview_info, "Refreshing build preview…");
+    }
+    set_text(g_app.status, "Refreshing build preview…");
+    HANDLE thread = CreateThread(NULL, 0, build_preview_thread, job, 0, NULL);
+    if (!thread) {
+        if (loading) ShowWindow(loading, SW_HIDE);
+        free(job->provider);
+        free(job->folder);
+        free(job);
+    } else {
+        CloseHandle(thread);
+    }
 }
 
 static char *current_crop_json(HWND pane, int zoom_id, int move_x_id, int move_y_id) {
@@ -848,6 +1499,58 @@ static int pick_file(HWND owner, int save, const wchar_t *filter_name,
                 CoTaskMemFree(path);
             }
             item->lpVtbl->Release(item);
+        }
+    }
+    dialog->lpVtbl->Release(dialog);
+    return ok;
+}
+
+static int pick_files_multi(HWND owner, const wchar_t *filter_name,
+                            const wchar_t *filter_spec, char ***out_paths,
+                            size_t *count_out) {
+    *out_paths = NULL;
+    *count_out = 0;
+    IFileOpenDialog *dialog = NULL;
+    HRESULT hr = CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER,
+                                  &IID_IFileOpenDialog, (void **)&dialog);
+    if (FAILED(hr) || !dialog) return 0;
+    COMDLG_FILTERSPEC filters[] = {{filter_name, filter_spec}};
+    dialog->lpVtbl->SetFileTypes(dialog, 1, filters);
+    dialog->lpVtbl->SetFileTypeIndex(dialog, 1);
+    DWORD options = 0;
+    dialog->lpVtbl->GetOptions(dialog, &options);
+    dialog->lpVtbl->SetOptions(dialog, options | FOS_ALLOWMULTISELECT);
+    hr = dialog->lpVtbl->Show(dialog, owner);
+    int ok = 0;
+    if (SUCCEEDED(hr)) {
+        IShellItemArray *items = NULL;
+        if (SUCCEEDED(dialog->lpVtbl->GetResults(dialog, &items)) && items) {
+            DWORD count = 0;
+            if (SUCCEEDED(items->lpVtbl->GetCount(items, &count)) && count > 0) {
+                char **paths = calloc(count, sizeof(char *));
+                if (paths) {
+                    size_t filled = 0;
+                    for (DWORD i = 0; i < count; i++) {
+                        IShellItem *item = NULL;
+                        if (FAILED(items->lpVtbl->GetItemAt(items, i, &item)) || !item) continue;
+                        PWSTR path = NULL;
+                        if (SUCCEEDED(item->lpVtbl->GetDisplayName(item, SIGDN_FILESYSPATH, &path)) && path) {
+                            char *utf8 = wide_to_utf8(path);
+                            if (utf8) paths[filled++] = utf8;
+                            CoTaskMemFree(path);
+                        }
+                        item->lpVtbl->Release(item);
+                    }
+                    if (filled > 0) {
+                        *out_paths = paths;
+                        *count_out = filled;
+                        ok = 1;
+                    } else {
+                        free(paths);
+                    }
+                }
+            }
+            items->lpVtbl->Release(items);
         }
     }
     dialog->lpVtbl->Release(dialog);
@@ -934,6 +1637,277 @@ static int pick_save_file_esv(HWND owner, const char *initial_dir_utf8,
     }
     dialog->lpVtbl->Release(dialog);
     return ok;
+}
+
+static void draw_theme_button(LPDRAWITEMSTRUCT dis);
+
+typedef struct {
+    HWND dlg_hwnd;
+    int result;
+    void *ctx;
+    int (*on_ok)(HWND dlg, void *ctx); /* returns TRUE to close with result 1 */
+} ModalDialog;
+
+static LRESULT CALLBACK themed_dialog_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    ModalDialog *modal = (ModalDialog *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    switch (msg) {
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORLISTBOX: {
+            HDC dc = (HDC)wp;
+            SetTextColor(dc, THEME_TEXTFIELD);
+            SetBkColor(dc, THEME_FIELD);
+            return (LRESULT)g_app.brush_field;
+        }
+        case WM_CTLCOLORSTATIC:
+            return (LRESULT)theme_ctlcolor_static(hwnd, (HDC)wp, (HWND)lp);
+        case WM_DRAWITEM: {
+            LPDRAWITEMSTRUCT draw = (LPDRAWITEMSTRUCT)lp;
+            if (draw->CtlType == ODT_BUTTON) {
+                draw_theme_button(draw);
+                return TRUE;
+            }
+            break;
+        }
+        case WM_COMMAND: {
+            int id = LOWORD(wp);
+            int code = HIWORD(wp);
+            if (id == IDCANCEL) {
+                if (modal) modal->result = 0;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            if (id == IDOK && modal && modal->on_ok) {
+                if (modal->on_ok(hwnd, modal->ctx)) {
+                    modal->result = 1;
+                    DestroyWindow(hwnd);
+                }
+                return 0;
+            }
+            break;
+        }
+        case WM_KEYDOWN:
+            if (wp == VK_RETURN && modal && modal->on_ok) {
+                if (modal->on_ok(hwnd, modal->ctx)) {
+                    modal->result = 1;
+                    DestroyWindow(hwnd);
+                }
+                return 0;
+            }
+            break;
+        case WM_CLOSE:
+            if (modal) modal->result = 0;
+            DestroyWindow(hwnd);
+            return 0;
+        case WM_DESTROY:
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static int run_modal_dialog(HWND owner, ModalDialog *modal) {
+    HWND dlg = modal->dlg_hwnd;
+    EnableWindow(owner, FALSE);
+    ShowWindow(dlg, SW_SHOW);
+    SetWindowPos(dlg, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    SetForegroundWindow(dlg);
+    MSG message;
+    int quit_code = -1;
+    while (IsWindow(dlg)) {
+        while (PeekMessageW(&message, NULL, 0, 0, PM_REMOVE)) {
+            if (message.message == WM_QUIT) {
+                quit_code = (int)message.wParam;
+                break;
+            }
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+            if (!IsWindow(dlg)) break;
+        }
+        if (!IsWindow(dlg) || quit_code >= 0) break;
+        Sleep(1);
+    }
+    SetWindowPos(dlg, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    EnableWindow(owner, TRUE);
+    SetForegroundWindow(owner);
+    if (quit_code >= 0) PostQuitMessage(quit_code);
+    return modal->result;
+}
+
+static HWND create_themed_dialog(HWND owner, const wchar_t *title, int w, int h,
+                                 const wchar_t *class_name) {
+    RECT owner_rect;
+    GetWindowRect(owner, &owner_rect);
+    int x = owner_rect.left + ((owner_rect.right - owner_rect.left) - w) / 2;
+    int y = owner_rect.top + ((owner_rect.bottom - owner_rect.top) - h) / 2;
+    return CreateWindowExW(WS_EX_DLGMODALFRAME, class_name, title,
+                           WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                           x, y, w, h, owner, NULL, GetModuleHandleW(NULL), NULL);
+}
+
+
+/* ------------------------------------------------------------------ */
+/* Add Name and Scan option dialogs                                    */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    char *name;
+} AddNameCtx;
+
+static int add_name_on_ok(HWND dlg, void *ctx_v) {
+    AddNameCtx *ctx = (AddNameCtx *)ctx_v;
+    char *name = get_text(GetDlgItem(dlg, IDC_C_NAME));
+    char *validated = name ? dsscc_validate_custom_art_name(name) : NULL;
+    free(name);
+    if (!validated) {
+        MessageBoxW(dlg, L"Invalid custom artwork name.",
+                    L"DS Style Card Companion", MB_OK | MB_ICONWARNING);
+        return FALSE;
+    }
+    char *size_text = combo_text(GetDlgItem(g_app.panes[2], IDC_C_SIZE));
+    int duplicate = 0;
+    for (size_t i = 0; i < g_app.customs_len; i++) {
+        CustomEntry *e = &g_app.customs[i];
+        if (e->relative && e->relative[0]) continue;
+        if (_stricmp(e->new_code ? e->new_code : "", validated) == 0 &&
+            strcmp(e->size ? e->size : "", size_text && size_text[0] ? size_text : "80x80") == 0) {
+            duplicate = 1;
+        }
+    }
+    free(size_text);
+    if (duplicate) {
+        free(validated);
+        MessageBoxW(dlg, L"That name and size are already in the list.",
+                    L"DS Style Card Companion", MB_OK);
+        return FALSE;
+    }
+    ctx->name = validated;
+    return TRUE;
+}
+
+static int show_add_name_dialog(HWND owner, char **name_out) {
+    AddNameCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ModalDialog modal;
+    memset(&modal, 0, sizeof(modal));
+    modal.ctx = &ctx;
+    modal.on_ok = add_name_on_ok;
+    HWND dlg = create_themed_dialog(owner, L"Add Custom Art Name", 400, 190, L"DssccDialog");
+    if (!dlg) return 0;
+    modal.dlg_hwnd = dlg;
+    SetWindowLongPtrW(dlg, GWLP_USERDATA, (LONG_PTR)&modal);
+    make_label("ROM filename (without extension) or system folder", 16, 14, 368, 20, dlg, -1);
+    HWND entry = make_control(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP,
+                              16, 38, 368, 24, dlg, IDC_C_NAME);
+    make_label_muted("For example: Pokemon Emerald Rogue or Game Boy Advance",
+                     16, 68, 368, 20, dlg, -1);
+    make_button("Cancel", 196, 116, 88, 30, dlg, IDCANCEL);
+    make_button("Add", 292, 116, 92, 30, dlg, IDOK);
+    SetFocus(entry);
+    int result = run_modal_dialog(owner, &modal);
+    *name_out = result ? ctx.name : NULL;
+    if (!result) free(ctx.name);
+    return result;
+}
+
+typedef struct {
+    char *root;
+    char *folder;
+    char **sizes;
+    size_t size_count;
+    int include_gba;
+    int use_hash;
+    int auto_fallback;
+} ScanDialogResult;
+
+enum { IDC_SCAN_SIZES = 4001 };
+
+static int scan_dialog_on_ok(HWND dlg, void *ctx_v) {
+    ScanDialogResult *out = (ScanDialogResult *)ctx_v;
+    char *source_label = combo_text(GetDlgItem(dlg, IDC_C_SCAN_SOURCE));
+    free(out->folder);
+    out->folder = xstrdup(source_label && strcmp(source_label, "Gameplay Screenshot") == 0
+                              ? "Named_Snaps"
+                              : (source_label && strcmp(source_label, "Title Screen") == 0
+                                     ? "Named_Titles" : "Named_Boxarts"));
+    free(source_label);
+    char *sizes_text = combo_text(GetDlgItem(dlg, IDC_SCAN_SIZES));
+    for (size_t i = 0; i < out->size_count; i++) free(out->sizes[i]);
+    free(out->sizes);
+    out->sizes = NULL;
+    out->size_count = 0;
+    if (sizes_text && strcmp(sizes_text, "Wide and square") == 0) {
+        out->sizes = malloc(2 * sizeof(char *));
+        out->sizes[0] = xstrdup("120x80");
+        out->sizes[1] = xstrdup("80x80");
+        out->size_count = 2;
+    } else if (sizes_text && strcmp(sizes_text, "Square, 80x80") == 0) {
+        out->sizes = malloc(sizeof(char *));
+        out->sizes[0] = xstrdup("80x80");
+        out->size_count = 1;
+    } else {
+        out->sizes = malloc(sizeof(char *));
+        out->sizes[0] = xstrdup("120x80");
+        out->size_count = 1;
+    }
+    free(sizes_text);
+    out->include_gba = SendMessageW(GetDlgItem(dlg, IDC_C_SCAN_GBA), BM_GETCHECK, 0, 0) == BST_CHECKED;
+    out->use_hash = SendMessageW(GetDlgItem(dlg, IDC_C_SCAN_HASH), BM_GETCHECK, 0, 0) == BST_CHECKED;
+    out->auto_fallback = SendMessageW(GetDlgItem(dlg, IDC_C_SCAN_AUTO), BM_GETCHECK, 0, 0) == BST_CHECKED;
+    return TRUE;
+}
+
+static int show_scan_dialog(HWND owner, const char *root, ScanDialogResult *out) {
+    ModalDialog modal;
+    memset(&modal, 0, sizeof(modal));
+    modal.ctx = out;
+    modal.on_ok = scan_dialog_on_ok;
+    HWND dlg = create_themed_dialog(owner, L"Scan SD Card", 560, 400, L"DssccDialog");
+    if (!dlg) return 0;
+    modal.dlg_hwnd = dlg;
+    SetWindowLongPtrW(dlg, GWLP_USERDATA, (LONG_PTR)&modal);
+    make_heading("Find artwork for games found on the SD card", 18, 14, 524, 22, dlg);
+    char root_text[1200];
+    snprintf(root_text, sizeof(root_text),
+             "SD card: %s\nChoose the SD card root to preserve the folder paths used by your ROM browser.",
+             root);
+    make_label_muted(root_text, 18, 40, 524, 40, dlg, -1);
+    make_label("Artwork Type", 18, 90, 150, 20, dlg, -1);
+    HWND source = make_combo(176, 88, 240, dlg, IDC_C_SCAN_SOURCE);
+    combo_add(source, "Box Art");
+    combo_add(source, "Gameplay Screenshot");
+    combo_add(source, "Title Screen");
+    SendMessageW(source, CB_SETCURSEL, 0, 0);
+    make_label("Thumbnail Sizes", 18, 126, 150, 20, dlg, -1);
+    HWND sizes = make_combo(176, 124, 240, dlg, IDC_SCAN_SIZES);
+    combo_add(sizes, "Wide and square");
+    combo_add(sizes, "Wide, 120x80");
+    combo_add(sizes, "Square, 80x80");
+    SendMessageW(sizes, CB_SETCURSEL, 2, 0); /* Box Art default: Square, 80x80 */
+    make_control(L"BUTTON", L"Include Game Boy Advance files",
+                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                 18, 162, 360, 22, dlg, IDC_C_SCAN_GBA);
+    make_control(L"BUTTON", L"Use ROM hashes if name searches fail (slower; reads ROM files)",
+                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                 18, 190, 524, 22, dlg, IDC_C_SCAN_HASH);
+    make_control(L"BUTTON", L"Try fallback providers automatically if artwork cannot be downloaded",
+                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                 18, 218, 524, 22, dlg, IDC_C_SCAN_AUTO);
+    make_label_muted("Search order: Libretro → TheGamesDB → ScreenScraper → IGDB. "
+                     "Automatic fallback skips the prompt after a download fails. "
+                     "ROM hash searches check TheGamesDB and ScreenScraper. "
+                     "Mirrored artwork follows ROM folders under IMGS and IMGS2.",
+                     18, 248, 524, 66, dlg, -1);
+    make_button("Cancel", 322, 330, 100, 32, dlg, IDCANCEL);
+    make_button("Scan", 430, 330, 112, 32, dlg, IDOK);
+    int result = run_modal_dialog(owner, &modal);
+    if (!result) {
+        free(out->folder);
+        out->folder = NULL;
+        for (size_t i = 0; i < out->size_count; i++) free(out->sizes[i]);
+        free(out->sizes);
+        out->sizes = NULL;
+        out->size_count = 0;
+    }
+    return result;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1058,12 +2032,37 @@ static void start_search(void) {
                                       ? "Named_Titles" : "Named_Boxarts"));
     free(source_label);
     job->system = combo_text(GetDlgItem(pane, IDC_S_SYSTEM));
+    gallery_clear();
+    if (g_app.sd_active_index >= 0 &&
+        (size_t)g_app.sd_active_index < g_app.sd_games_len) {
+        int idx = g_app.sd_active_index;
+        free(g_app.sd_ctx_title);
+        free(g_app.sd_ctx_system);
+        free(g_app.sd_ctx_path);
+        free(g_app.sd_ctx_relative);
+        g_app.sd_ctx_title = g_app.sd_games[idx].title;
+        g_app.sd_ctx_system = g_app.sd_games[idx].system;
+        g_app.sd_ctx_path = g_app.sd_games[idx].path;
+        g_app.sd_ctx_relative = g_app.sd_games[idx].relative;
+        memmove(&g_app.sd_games[idx], &g_app.sd_games[idx + 1],
+                (g_app.sd_games_len - (size_t)idx - 1) * sizeof(*g_app.sd_games));
+        g_app.sd_games_len--;
+        g_app.sd_active_index = -1;
+        sd_games_populate_combo();
+    }
     dsscc_provider_results_free(&g_app.search_results);
     memset(&g_app.search_results, 0, sizeof(g_app.search_results));
     dsscc_pixels_free(&g_app.search_source);
     g_app.search_has_source = 0;
     HWND list = GetDlgItem(pane, IDC_S_RESULTS);
     SendMessageW(list, LB_RESETCONTENT, 0, 0);
+    {
+        HWND loading = GetDlgItem(pane, IDC_S_LOADBAR);
+        if (loading) {
+            ShowWindow(loading, SW_SHOW);
+            SendMessageW(loading, PBM_SETMARQUEE, TRUE, 50);
+        }
+    }
     set_text(g_app.status, "Searching for artwork...");
     HANDLE thread = CreateThread(NULL, 0, search_thread, job, 0, NULL);
     if (thread) CloseHandle(thread);
@@ -1076,6 +2075,13 @@ static void apply_search_done(SearchDone *done) {
         free(done->error);
         free(done);
         return;
+    }
+    {
+        HWND loading = GetDlgItem(g_app.panes[1], IDC_S_LOADBAR);
+        if (loading) {
+            SendMessageW(loading, PBM_SETMARQUEE, FALSE, 0);
+            ShowWindow(loading, SW_HIDE);
+        }
     }
     if (done->error) {
         wchar_t *wide = utf8_to_wide(done->error);
@@ -1187,16 +2193,18 @@ static void add_search_result_to_custom(void) {
     }
     CustomEntry *entry = &g_app.customs[g_app.customs_len++];
     memset(entry, 0, sizeof(*entry));
-    entry->rom_path = xstrdup("");
+    entry->rom_path = xstrdup(g_app.sd_ctx_path ? g_app.sd_ctx_path : "");
     entry->title = xstrdup(query && query[0] ? query : result->label);
     entry->old_code = xstrdup("----");
     entry->new_code = xstrdup(query && query[0] ? query : result->label);
     entry->image_path = cache_path;
     entry->size = xstrdup(size_text && size_text[0] ? size_text : "80x80");
-    entry->system = xstrdup(system);
-    entry->relative = xstrdup("");
+    entry->system = xstrdup(g_app.sd_ctx_system && g_app.sd_ctx_system[0]
+                                ? g_app.sd_ctx_system : system);
+    entry->relative = xstrdup(g_app.sd_ctx_relative ? g_app.sd_ctx_relative : "");
     entry->crop_json = current_crop_json(pane, IDC_S_ZOOM, IDC_S_MOVEX, IDC_S_MOVEY);
     free(query); free(system); free(size_text);
+    sd_games_clear_ctx();
     refresh_custom_list();
     save_settings();
     set_text(g_app.status, "Added to Custom Pack.");
@@ -1270,46 +2278,88 @@ static void add_search_exception(void) {
 /* Custom list / exceptions list                                       */
 /* ------------------------------------------------------------------ */
 
+static void free_custom_entry_fields(CustomEntry *e) {
+    free(e->rom_path); free(e->title); free(e->old_code);
+    free(e->new_code); free(e->image_path); free(e->size);
+    free(e->system); free(e->relative); free(e->crop_json);
+    memset(e, 0, sizeof(*e));
+}
+
 static void refresh_custom_list(void) {
     HWND list = GetDlgItem(g_app.panes[2], IDC_C_LIST);
     if (!list) return;
-    SendMessageW(list, LB_RESETCONTENT, 0, 0);
+    g_custom_refreshing = 1;
+    size_t sel_count = 0;
+    int *selected = listview_selected_data(list, &sel_count);
+    ListView_DeleteAllItems(list);
     char *filter = combo_text(GetDlgItem(g_app.panes[2], IDC_C_SYSTEM_FILTER));
+    LVITEMW item;
     for (size_t i = 0; i < g_app.customs_len; i++) {
         CustomEntry *e = &g_app.customs[i];
-        if (filter && filter[0] && strcmp(filter, "All") != 0 &&
-            (!e->system || strcmp(e->system, filter) != 0)) {
-            continue;
+        const char *source = e->system;
+        if (!source || !source[0]) source = e->rom_path && e->rom_path[0] ? "Other" : "Manual";
+        const char *image_name = "";
+        char image_name_buf[512];
+        if (e->image_path && e->image_path[0]) {
+            const char *slash = strrchr(e->image_path, '\\');
+            const char *fwd = strrchr(e->image_path, '/');
+            if (fwd && (!slash || fwd > slash)) slash = fwd;
+            image_name = slash ? slash + 1 : e->image_path;
         }
-        char line[1024];
-        snprintf(line, sizeof(line), "%s | %s | %s", e->new_code ? e->new_code : "",
-                 e->size ? e->size : "", e->system ? e->system : "");
-        wchar_t *wide = utf8_to_wide(line);
-        if (wide) {
-            LRESULT idx = SendMessageW(list, LB_ADDSTRING, 0, (LPARAM)wide);
-            SendMessageW(list, LB_SETITEMDATA, (WPARAM)idx, (LPARAM)i);
-            free(wide);
+        (void)image_name_buf;
+        memset(&item, 0, sizeof(item));
+        item.mask = LVIF_TEXT | LVIF_PARAM;
+        item.lParam = (LPARAM)i;
+        item.iItem = (int)i;
+        item.iSubItem = 0;
+        wchar_t *wide = utf8_to_wide(e->new_code ? e->new_code : "");
+        item.pszText = wide ? wide : L"";
+        ListView_InsertItem(list, &item);
+        free(wide);
+        int row = ListView_GetItemCount(list) - 1;
+        listview_set_text(list, row, 1, source);
+        listview_set_text(list, row, 2, e->size ? e->size : "");
+        listview_set_text(list, row, 3, image_name);
+    }
+    for (size_t s = 0; s < sel_count; s++) {
+        for (int row = 0; row < ListView_GetItemCount(list); row++) {
+            LVITEMW existing;
+            memset(&existing, 0, sizeof(existing));
+            existing.mask = LVIF_PARAM;
+            existing.iItem = row;
+            if (ListView_GetItem(list, &existing) && (int)existing.lParam == selected[s]) {
+                ListView_SetItemState(list, row, LVIS_SELECTED, LVIS_SELECTED);
+            }
         }
     }
+    free(selected);
     free(filter);
+    listview_stretch_last_column(list);
+    g_custom_refreshing = 0;
 }
 
 static void refresh_exceptions_list(void) {
     HWND list = GetDlgItem(g_app.panes[3], IDC_X_LIST);
     if (!list) return;
-    SendMessageW(list, LB_RESETCONTENT, 0, 0);
+    ListView_DeleteAllItems(list);
     for (size_t i = 0; i < g_app.exceptions_len; i++) {
         ExceptionEntry *e = &g_app.exceptions[i];
-        char line[1024];
-        snprintf(line, sizeof(line), "%s | %s | %s | %s",
-                 e->title ? e->title : "", e->size ? e->size : "",
-                 e->provider ? e->provider : "", e->label ? e->label : "");
-        wchar_t *wide = utf8_to_wide(line);
-        if (wide) {
-            SendMessageW(list, LB_ADDSTRING, 0, (LPARAM)wide);
-            free(wide);
-        }
+        LVITEMW item;
+        memset(&item, 0, sizeof(item));
+        item.mask = LVIF_TEXT | LVIF_PARAM;
+        item.lParam = (LPARAM)i;
+        item.iItem = (int)i;
+        item.iSubItem = 0;
+        wchar_t *wide = utf8_to_wide(e->title ? e->title : "");
+        item.pszText = wide ? wide : L"";
+        ListView_InsertItem(list, &item);
+        free(wide);
+        int row = ListView_GetItemCount(list) - 1;
+        listview_set_text(list, row, 1, e->size ? e->size : "");
+        listview_set_text(list, row, 2, e->provider ? e->provider : "");
+        listview_set_text(list, row, 3, e->label ? e->label : "");
     }
+    listview_stretch_last_column(list);
 }
 
 static void refresh_custom_system_filter(void) {
@@ -1382,6 +2432,20 @@ static void handle_progress_msg(ProgressMsg *msg) {
     snprintf(line, sizeof(line), "%s - %s", msg->heading ? msg->heading : "",
              msg->detail ? msg->detail : "");
     set_text(g_app.status, line);
+    if (g_app.gba_status_label && msg->heading &&
+        strncmp(msg->heading, "Converting", 10) == 0) {
+        HWND bar = GetDlgItem(g_app.panes[0], IDC_B_PROGRESSBAR);
+        if (bar) {
+            ShowWindow(bar, SW_SHOW);
+            if (msg->total > 0) {
+                int pct = (int)((msg->current * 100) / msg->total);
+                if (pct < 0) pct = 0;
+                if (pct > 100) pct = 100;
+                SendMessageW(bar, PBM_SETPOS, (WPARAM)pct, 0);
+            }
+        }
+        set_text(g_app.gba_status_label, msg->heading);
+    }
     free(msg->heading);
     free(msg->detail);
     free(msg);
@@ -1490,6 +2554,7 @@ static void apply_scan_done(DssccSdScanResult *result) {
     g_app.scan_thread = NULL;
     EnableWindow(GetDlgItem(g_app.panes[2], IDC_C_SCAN), TRUE);
     EnableWindow(GetDlgItem(g_app.panes[2], IDC_C_SCAN_CANCEL), FALSE);
+    ShowWindow(GetDlgItem(g_app.panes[2], IDC_C_SCAN_CANCEL), SW_HIDE);
     if (!result) {
         set_text(g_app.status, "SD scan failed.");
         return;
@@ -2085,7 +3150,7 @@ static DWORD WINAPI gba_build_thread(LPVOID param) {
                 use_local = 0;
                 (void)use_local;
             }
-            if (rc == 0 && results.len > 0) {
+        if (rc == 0 && results.len > 0) {
                 if (dsscc_wic_decode(results.items[0].image_data, results.items[0].image_len, &source) == 0) {
                     have_source = 1;
                 }
@@ -2170,6 +3235,10 @@ static void start_gba_build(void) {
     selected_regions[1] = SendMessageW(GetDlgItem(pane, IDC_B_REGION_EU), BM_GETCHECK, 0, 0) == BST_CHECKED;
     selected_regions[2] = SendMessageW(GetDlgItem(pane, IDC_B_REGION_JP), BM_GETCHECK, 0, 0) == BST_CHECKED;
     selected_regions[3] = SendMessageW(GetDlgItem(pane, IDC_B_REGION_OTHER), BM_GETCHECK, 0, 0) == BST_CHECKED;
+    for (int i = 0; i < 4; i++) {
+        g_app.region_selected[i] = selected_regions[i];
+        g_app.region_enabled[i] = selected_regions[i];
+    }
     int exceptions_only = SendMessageW(GetDlgItem(pane, IDC_B_EXC_ONLY), BM_GETCHECK, 0, 0) == BST_CHECKED;
     char *build_size = combo_text(GetDlgItem(pane, IDC_B_SIZE));
     GbaTask *tasks = NULL;
@@ -2309,11 +3378,23 @@ static void start_gba_build(void) {
     free(source_label);
     g_app.build_cancel = 0;
     EnableWindow(GetDlgItem(pane, IDC_B_BUILD), FALSE);
+    ShowWindow(GetDlgItem(pane, IDC_B_CANCEL), SW_SHOW);
     EnableWindow(GetDlgItem(pane, IDC_B_CANCEL), TRUE);
+    {
+        HWND bar = GetDlgItem(pane, IDC_B_PROGRESSBAR);
+        if (bar) {
+            ShowWindow(bar, SW_SHOW);
+            SendMessageW(bar, PBM_SETPOS, 0, 0);
+        }
+        if (g_app.gba_status_label) set_text(g_app.gba_status_label, "Ready to build.");
+        if (g_app.gba_output_label) set_text(g_app.gba_output_label, "");
+    }
     g_app.build_thread = CreateThread(NULL, 0, gba_build_thread, job, 0, NULL);
     if (!g_app.build_thread) {
         EnableWindow(GetDlgItem(pane, IDC_B_BUILD), TRUE);
         EnableWindow(GetDlgItem(pane, IDC_B_CANCEL), FALSE);
+        ShowWindow(GetDlgItem(pane, IDC_B_CANCEL), SW_HIDE);
+        ShowWindow(GetDlgItem(pane, IDC_B_PROGRESSBAR), SW_HIDE);
         for (size_t i = 0; i < tasks_len; i++) free(tasks[i].size_name);
         free(tasks);
         free(views);
@@ -2329,6 +3410,18 @@ static void apply_gba_done(void *opaque) {
     g_app.build_thread = NULL;
     EnableWindow(GetDlgItem(g_app.panes[0], IDC_B_BUILD), TRUE);
     EnableWindow(GetDlgItem(g_app.panes[0], IDC_B_CANCEL), FALSE);
+    ShowWindow(GetDlgItem(g_app.panes[0], IDC_B_CANCEL), SW_HIDE);
+    if (g_app.gba_status_label) {
+        char short_status[256];
+        snprintf(short_status, sizeof(short_status), "%s. Created %zu thumbnails. %zu could not be found.",
+                 done->cancelled ? "Cancelled" : "Success", done->made, done->missed);
+        set_text(g_app.gba_status_label, short_status);
+    }
+    if (g_app.gba_output_label) {
+        char output_text[1100];
+        snprintf(output_text, sizeof(output_text), "%s", done->run_dir ? done->run_dir : "");
+        set_text(g_app.gba_output_label, output_text);
+    }
     char status[512];
     snprintf(status, sizeof(status), "%s. Created %zu thumbnails. %zu could not be found. Output: %s",
              done->cancelled ? "Cancelled" : "Success", done->made, done->missed,
@@ -2345,302 +3438,823 @@ static void apply_gba_done(void *opaque) {
 /* Pane construction                                                   */
 /* ------------------------------------------------------------------ */
 
+/* Track a control for manual scrolling of the Search left panel. */
+static void scroll_track(HWND pane, HWND hwnd) {
+    if (!hwnd) return;
+    RECT rect;
+    GetWindowRect(hwnd, &rect);
+    MapWindowPoints(HWND_DESKTOP, pane, (LPPOINT)&rect, 2);
+    HWND *items = realloc(g_app.scroll_items, (g_app.scroll_count + 1) * sizeof(HWND));
+    RECT *orig = realloc(g_app.scroll_orig, (g_app.scroll_count + 1) * sizeof(RECT));
+    if (!items || !orig) return;
+    g_app.scroll_items = items;
+    g_app.scroll_orig = orig;
+    g_app.scroll_items[g_app.scroll_count] = hwnd;
+    g_app.scroll_orig[g_app.scroll_count] = rect;
+    g_app.scroll_count++;
+    if (rect.bottom > g_app.scroll_max) g_app.scroll_max = rect.bottom;
+}
+
+static void scroll_apply(void) {
+    HWND pane = g_app.panes[1];
+    if (!pane) return;
+    if (g_app.scroll_offset < 0) g_app.scroll_offset = 0;
+    int max_off = g_app.scroll_max - g_app.pane_h;
+    if (max_off < 0) max_off = 0;
+    if (g_app.scroll_offset > max_off) g_app.scroll_offset = max_off;
+    for (size_t i = 0; i < g_app.scroll_count; i++) {
+        RECT *r = &g_app.scroll_orig[i];
+        SetWindowPos(g_app.scroll_items[i], NULL, r->left, r->top - g_app.scroll_offset,
+                     r->right - r->left, r->bottom - r->top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if (g_app.scroll_bar) {
+        SCROLLINFO info;
+        memset(&info, 0, sizeof(info));
+        info.cbSize = sizeof(info);
+        info.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+        info.nMin = 0;
+        info.nMax = g_app.scroll_max;
+        info.nPage = g_app.pane_h;
+        info.nPos = g_app.scroll_offset;
+        SetScrollInfo(g_app.scroll_bar, SB_CTL, &info, TRUE);
+        ShowWindow(g_app.scroll_bar, max_off > 0 ? SW_SHOW : SW_HIDE);
+    }
+}
+
+/* Track a control for manual scrolling of the GBA Pack left panel. */
+static void gba_scroll_track(HWND pane, HWND hwnd) {
+    if (!hwnd) return;
+    RECT rect;
+    GetWindowRect(hwnd, &rect);
+    MapWindowPoints(HWND_DESKTOP, pane, (LPPOINT)&rect, 2);
+    HWND *items = realloc(g_app.gba_scroll_items, (g_app.gba_scroll_count + 1) * sizeof(HWND));
+    RECT *orig = realloc(g_app.gba_scroll_orig, (g_app.gba_scroll_count + 1) * sizeof(RECT));
+    if (!items || !orig) return;
+    g_app.gba_scroll_items = items;
+    g_app.gba_scroll_orig = orig;
+    g_app.gba_scroll_items[g_app.gba_scroll_count] = hwnd;
+    g_app.gba_scroll_orig[g_app.gba_scroll_count] = rect;
+    g_app.gba_scroll_count++;
+    if (rect.bottom > g_app.gba_scroll_max) g_app.gba_scroll_max = rect.bottom;
+}
+
+static void gba_scroll_apply(void) {
+    if (g_app.gba_scroll_offset < 0) g_app.gba_scroll_offset = 0;
+    int max_off = g_app.gba_scroll_max - g_app.pane_h;
+    if (max_off < 0) max_off = 0;
+    if (g_app.gba_scroll_offset > max_off) g_app.gba_scroll_offset = max_off;
+    for (size_t i = 0; i < g_app.gba_scroll_count; i++) {
+        RECT *r = &g_app.gba_scroll_orig[i];
+        SetWindowPos(g_app.gba_scroll_items[i], NULL, r->left, r->top - g_app.gba_scroll_offset,
+                     r->right - r->left, r->bottom - r->top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if (g_app.gba_scroll_bar) {
+        SCROLLINFO info;
+        memset(&info, 0, sizeof(info));
+        info.cbSize = sizeof(info);
+        info.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+        info.nMin = 0;
+        info.nMax = g_app.gba_scroll_max;
+        info.nPage = g_app.pane_h;
+        info.nPos = g_app.gba_scroll_offset;
+        SetScrollInfo(g_app.gba_scroll_bar, SB_CTL, &info, TRUE);
+        ShowWindow(g_app.gba_scroll_bar, max_off > 0 ? SW_SHOW : SW_HIDE);
+    }
+}
+
+static void gallery_clear(void) {
+    for (size_t i = 0; i < g_gallery_count; i++) {
+        if (g_gallery_bitmaps[i]) DeleteObject(g_gallery_bitmaps[i]);
+    }
+    free(g_gallery_bitmaps);
+    g_gallery_bitmaps = NULL;
+    g_gallery_count = 0;
+}
+
+static HBITMAP gallery_bitmap_for(size_t index) {
+    if (index >= g_app.search_results.len) return NULL;
+    if (g_gallery_count != g_app.search_results.len) {
+        gallery_clear();
+        g_gallery_bitmaps = calloc(g_app.search_results.len ? g_app.search_results.len : 1,
+                                   sizeof(HBITMAP));
+        g_gallery_count = g_app.search_results.len;
+        if (!g_gallery_bitmaps) return NULL;
+    }
+    if (g_gallery_bitmaps[index]) return g_gallery_bitmaps[index];
+    DssccProviderResult *result = &g_app.search_results.items[index];
+    DssccPixels decoded;
+    memset(&decoded, 0, sizeof(decoded));
+    if (dsscc_wic_decode(result->image_data, result->image_len, &decoded) != 0) return NULL;
+    DssccPixels thumb;
+    memset(&thumb, 0, sizeof(thumb));
+    HBITMAP bitmap = NULL;
+    if (dsscc_prepare_image(&decoded, 80, 80, 1, 0.5, 0.5, &thumb) == 0) {
+        bitmap = bitmap_from_pixels(&thumb);
+        dsscc_pixels_free(&thumb);
+    }
+    dsscc_pixels_free(&decoded);
+    g_gallery_bitmaps[index] = bitmap;
+    return bitmap;
+}
+
+static void sd_games_populate_combo(void) {
+    HWND combo = GetDlgItem(g_app.panes[1], IDC_S_UNMATCHED);
+    if (!combo) return;
+    SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+    for (size_t i = 0; i < g_app.sd_games_len; i++) {
+        char text[640];
+        const char *path = g_app.sd_games[i].path;
+        const char *name = g_app.sd_games[i].title;
+        if (path && path[0]) {
+            const char *slash = strrchr(path, '\\');
+            const char *fwd = strrchr(path, '/');
+            if (fwd && (!slash || fwd > slash)) slash = fwd;
+            if (slash) name = slash + 1;
+        }
+        snprintf(text, sizeof(text), "%s — %s", name ? name : "",
+                 g_app.sd_games[i].system ? g_app.sd_games[i].system : "");
+        wchar_t *wide = utf8_to_wide(text);
+        if (wide) {
+            SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)wide);
+            free(wide);
+        }
+    }
+    HWND clear_btn = GetDlgItem(g_app.panes[1], IDC_S_CLEAR_UNMATCHED);
+    if (clear_btn) EnableWindow(clear_btn, g_app.sd_games_len > 0);
+}
+
+static void sd_games_free_all(void) {
+    for (size_t i = 0; i < g_app.sd_games_len; i++) {
+        free(g_app.sd_games[i].title);
+        free(g_app.sd_games[i].system);
+        free(g_app.sd_games[i].path);
+        free(g_app.sd_games[i].relative);
+    }
+    free(g_app.sd_games);
+    g_app.sd_games = NULL;
+    g_app.sd_games_len = 0;
+    g_app.sd_active_index = -1;
+}
+
+static void sd_games_clear_ctx(void) {
+    free(g_app.sd_ctx_title);
+    free(g_app.sd_ctx_system);
+    free(g_app.sd_ctx_path);
+    free(g_app.sd_ctx_relative);
+    g_app.sd_ctx_title = NULL;
+    g_app.sd_ctx_system = NULL;
+    g_app.sd_ctx_path = NULL;
+    g_app.sd_ctx_relative = NULL;
+    g_app.sd_active_index = -1;
+}
+
+static int sd_game_key_exists(const char *path, const char *title, const char *system) {
+    for (size_t i = 0; i < g_app.sd_games_len; i++) {
+        if (_stricmp(g_app.sd_games[i].path ? g_app.sd_games[i].path : "", path ? path : "") == 0 &&
+            _stricmp(g_app.sd_games[i].title ? g_app.sd_games[i].title : "", title ? title : "") == 0 &&
+            _stricmp(g_app.sd_games[i].system ? g_app.sd_games[i].system : "",
+                     system ? system : "") == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int sd_games_append(const char *title, const char *system,
+                           const char *path, const char *relative) {
+    if (!title || !title[0]) return 0;
+    if (sd_game_key_exists(path, title, system)) return 0;
+    struct SdGame *grown = realloc(g_app.sd_games, (g_app.sd_games_len + 1) * sizeof(*grown));
+    if (!grown) return 0;
+    g_app.sd_games = grown;
+    struct SdGame *game = &g_app.sd_games[g_app.sd_games_len++];
+    game->title = xstrdup(title);
+    game->system = xstrdup(system && system[0] ? system : "Game Boy Advance");
+    game->path = xstrdup(path ? path : "");
+    game->relative = xstrdup(relative ? relative : "");
+    return 1;
+}
+
+static char *path_stem_dup(const char *path) {
+    const char *base = path ? path : "";
+    const char *slash = strrchr(base, '\\');
+    const char *fwd = strrchr(base, '/');
+    if (fwd && (!slash || fwd > slash)) slash = fwd;
+    if (slash) base = slash + 1;
+    const char *dot = strrchr(base, '.');
+    if (!dot || dot == base) return xstrdup(base);
+    size_t len = (size_t)(dot - base);
+    char *stem = malloc(len + 1);
+    if (!stem) return NULL;
+    memcpy(stem, base, len);
+    stem[len] = '\0';
+    return stem;
+}
+
+static void import_sd_scan_report(const char *report_path) {
+    uint8_t *data = NULL;
+    size_t len = 0;
+    char err[256];
+    int imported = 0;
+    /* Sibling JSON metadata takes precedence when present. */
+    char json_path[1100];
+    snprintf(json_path, sizeof(json_path), "%s", report_path);
+    char *dot = strrchr(json_path, '.');
+    char *slash = strrchr(json_path, '\\');
+    char *fwd = strrchr(json_path, '/');
+    if (fwd && (!slash || fwd > slash)) slash = fwd;
+    if (dot && (!slash || dot > slash)) {
+        strcpy(dot, ".json");
+        char *dot2 = strrchr(json_path, '.');
+        (void)dot2;
+    } else {
+        strncat(json_path, ".json", sizeof(json_path) - strlen(json_path) - 1);
+    }
+    FILE *probe = fopen(json_path, "rb");
+    if (probe) {
+        fclose(probe);
+        if (dsscc_read_bounded_file(json_path, 16 * 1024 * 1024, "The scan report metadata",
+                                    &data, &len, err, sizeof(err)) == 0) {
+            DssccJson *root = NULL;
+            if (dsscc_json_parse((const char *)data, len, &root, err, sizeof(err)) == 0 && root) {
+                const DssccJson *list = dsscc_json_get(root, "unmatched_games");
+                if (list && list->type == DSSCC_JSON_ARRAY) {
+                    for (size_t i = 0; i < list->len; i++) {
+                        const DssccJson *item = list->items[i];
+                        if (!item || item->type != DSSCC_JSON_OBJECT) continue;
+                        const DssccJson *title = dsscc_json_get(item, "title");
+                        if (!title || title->type != DSSCC_JSON_STRING || !title->string) continue;
+                        const DssccJson *system = dsscc_json_get(item, "system");
+                        const DssccJson *path = dsscc_json_get(item, "path");
+                        const DssccJson *relative = dsscc_json_get(item, "relative");
+                        const char *sys_name = system && system->type == DSSCC_JSON_STRING
+                                                   ? system->string : "Game Boy Advance";
+                        const DssccSystemInfo *sys_info = dsscc_system_by_name(sys_name);
+                        const char *canonical = sys_info ? sys_info->name : NULL;
+                        if (sd_games_append(title->string, canonical ? canonical : sys_name,
+                                            path && path->type == DSSCC_JSON_STRING ? path->string : "",
+                                            relative && relative->type == DSSCC_JSON_STRING
+                                                ? relative->string : "")) {
+                            imported++;
+                        }
+                    }
+                }
+                dsscc_json_free(root);
+            }
+            free(data);
+            data = NULL;
+        }
+    }
+    if (imported == 0) {
+        if (dsscc_read_bounded_file(report_path, 16 * 1024 * 1024, "The scan report",
+                                    &data, &len, err, sizeof(err)) != 0) {
+            char text[900];
+            snprintf(text, sizeof(text), "Could not read scan report:\n%s", err);
+            wchar_t *wide = utf8_to_wide(text);
+            MessageBoxW(g_app.main, wide ? wide : L"", L"DS Style Card Companion",
+                        MB_OK | MB_ICONWARNING);
+            free(wide);
+            return;
+        }
+        const char *prefix = "No artwork match found for ";
+        const char *suffix = " on any of the media providers.";
+        size_t prefix_len = strlen(prefix), suffix_len = strlen(suffix);
+        char *cursor = (char *)data;
+        char *end = (char *)data + len;
+        while (cursor < end) {
+            char *line_end = memchr(cursor, '\n', (size_t)(end - cursor));
+            size_t line_len = line_end ? (size_t)(line_end - cursor) : (size_t)(end - cursor);
+            while (line_len > 0 && (cursor[line_len - 1] == '\r' || cursor[line_len - 1] == ' ' ||
+                                    cursor[line_len - 1] == '\t')) line_len--;
+            size_t lead = 0;
+            while (lead < line_len && (cursor[lead] == ' ' || cursor[lead] == '\t')) lead++;
+            if (line_len >= lead + prefix_len + suffix_len &&
+                memcmp(cursor + lead, prefix, prefix_len) == 0 &&
+                memcmp(cursor + line_len - suffix_len, suffix, suffix_len) == 0) {
+                size_t title_len = line_len - lead - prefix_len - suffix_len;
+                char *title = malloc(title_len + 1);
+                if (title) {
+                    memcpy(title, cursor + lead + prefix_len, title_len);
+                    title[title_len] = '\0';
+                    const char *dot = strrchr(title, '.');
+                    const char *system = dot ? dsscc_system_for_extension(dot) : NULL;
+                    if (sd_games_append(title, system ? system : "Game Boy Advance", "", "")) {
+                        imported++;
+                    }
+                    free(title);
+                }
+            }
+            cursor = line_end ? line_end + 1 : end;
+        }
+        free(data);
+    }
+    if (imported == 0) {
+        MessageBoxW(g_app.main, L"No unmatched game entries were found in that report.",
+                    L"DS Style Card Companion", MB_OK);
+        return;
+    }
+    sd_games_populate_combo();
+    char status[256];
+    snprintf(status, sizeof(status), "Imported %d unmatched game(s) from the scan report.", imported);
+    set_text(g_app.status, status);
+}
+
+static HWND make_trackbar(HWND parent, int id, int x, int y, int w,
+                          int range_min, int range_max, int pos);
+
 static void build_search_pane(HWND pane) {
-    int y = 14;
-    make_label("Artwork Source", 14, y, 200, 20, pane, -1); y += 24;
-    HWND provider = make_combo(14, y, 220, pane, IDC_S_PROVIDER);
+    int y = 2;
+    HWND h;
+    h = make_heading("Search", 6, y, 252, 22, pane); scroll_track(pane, h); y += 28;
+    h = make_label("Artwork Source", 6, y, 252, 18, pane, -1); scroll_track(pane, h); y += 22;
+    HWND provider = make_combo(6, y, 240, pane, IDC_S_PROVIDER);
     combo_add(provider, "Libretro");
     combo_add(provider, "Local Pack");
     combo_add(provider, "TheGamesDB");
     combo_add(provider, "ScreenScraper");
     combo_add(provider, "IGDB");
     SendMessageW(provider, CB_SETCURSEL, 0, 0);
-    y += 34;
-    make_label("System", 14, y, 200, 20, pane, -1); y += 24;
-    HWND system = make_combo(14, y, 220, pane, IDC_S_SYSTEM);
+    scroll_track(pane, provider); y += 36;
+    h = make_label("System", 6, y, 252, 18, pane, -1); scroll_track(pane, h); y += 22;
+    HWND system = make_combo(6, y, 240, pane, IDC_S_SYSTEM);
     size_t count = 0;
     const DssccSystemInfo *systems = dsscc_systems(&count);
     for (size_t i = 0; i < count; i++) combo_add(system, systems[i].name);
     SendMessageW(system, CB_SETCURSEL, 0, 0);
-    y += 34;
-    make_label("Artwork Type", 14, y, 200, 20, pane, -1); y += 24;
-    HWND source = make_combo(14, y, 220, pane, IDC_S_SOURCE);
+    scroll_track(pane, system); y += 36;
+    h = make_label("Artwork Type", 6, y, 252, 18, pane, -1); scroll_track(pane, h); y += 22;
+    HWND source = make_combo(6, y, 240, pane, IDC_S_SOURCE);
     combo_add(source, "Box Art");
     combo_add(source, "Gameplay Screenshot");
     combo_add(source, "Title Screen");
     SendMessageW(source, CB_SETCURSEL, 0, 0);
-    y += 34;
-    make_button("Choose Local Pack...", 14, y, 220, 28, pane, IDC_S_LOCALPACK_BROWSE_2);
-    y += 40;
-    make_label("Thumbnail Size", 14, y, 200, 20, pane, -1); y += 24;
-    HWND size_combo = make_combo(14, y, 220, pane, IDC_S_SIZE);
+    scroll_track(pane, source); y += 36;
+    h = make_button("Choose Local Pack…", 6, y, 244, 28, pane, IDC_S_LOCALPACK_BROWSE_2);
+    scroll_track(pane, h); y += 36;
+    h = make_label("Thumbnail Size", 6, y, 252, 18, pane, -1); scroll_track(pane, h); y += 22;
+    HWND size_combo = make_combo(6, y, 240, pane, IDC_S_SIZE);
     combo_add(size_combo, "80x80");
     combo_add(size_combo, "120x80");
     SendMessageW(size_combo, CB_SETCURSEL, 0, 0);
-    y += 40;
-    make_label("Game", 14, y, 200, 20, pane, -1); y += 24;
-    make_control(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER,
-                 14, y, 220, 24, pane, IDC_S_QUERY);
-    y += 34;
-    make_button("Search Artwork", 14, y, 220, 32, pane, IDC_S_SEARCH);
-    y += 44;
-    make_button("Use Local Image...", 14, y, 220, 28, pane, IDC_S_LOCAL);
-    y += 36;
-    make_button("Add to Custom Pack", 14, y, 220, 28, pane, IDC_S_ADD_CUSTOM);
-    y += 36;
-    make_button("Add GBA Exception", 14, y, 220, 28, pane, IDC_S_ADD_EXCEPTION);
+    scroll_track(pane, size_combo); y += 36;
+    h = make_label("Artwork Priority", 6, y, 252, 18, pane, -1); scroll_track(pane, h); y += 22;
+    HWND region_list = make_control(L"LISTBOX", L"",
+                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER |
+                                    LBS_NOTIFY | LBS_HASSTRINGS,
+                                    6, y, 140, 72, pane, IDC_S_REGION_LIST);
+    scroll_track(pane, region_list);
+    h = make_button("Move Up", 152, y, 104, 22, pane, IDC_S_REGION_UP); scroll_track(pane, h);
+    h = make_button("Move Down", 152, y + 26, 104, 22, pane, IDC_S_REGION_DOWN); scroll_track(pane, h);
+    h = make_button("Toggle Region", 152, y + 52, 104, 22, pane, IDC_S_REGION_TOGGLE); scroll_track(pane, h);
+    y += 84;
+    h = make_label("Game", 6, y, 252, 18, pane, -1); scroll_track(pane, h); y += 22;
+    h = make_control(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER,
+                     6, y, 244, 24, pane, IDC_S_QUERY);
+    scroll_track(pane, h); y += 34;
+    h = make_label("Games Without Artwork Matches", 6, y, 252, 18, pane, -1); scroll_track(pane, h); y += 22;
+    HWND unmatched = make_combo(6, y, 244, pane, IDC_S_UNMATCHED);
+    scroll_track(pane, unmatched); y += 34;
+    h = make_button("Import Scan Report…", 6, y, 244, 28, pane, IDC_S_IMPORT_REPORT);
+    scroll_track(pane, h); y += 34;
+    HWND clear_btn = make_button("Clear Unmatched Games", 6, y, 244, 28, pane, IDC_S_CLEAR_UNMATCHED);
+    EnableWindow(clear_btn, FALSE);
+    scroll_track(pane, clear_btn); y += 38;
+    h = make_button("Search Artwork", 6, y, 244, 32, pane, IDC_S_SEARCH);
+    scroll_track(pane, h); y += 44;
+    h = make_label("Artwork", 6, y, 252, 18, pane, -1); scroll_track(pane, h); y += 22;
+    h = make_button("Use Local Image…", 6, y, 244, 28, pane, IDC_S_LOCAL);
+    scroll_track(pane, h); y += 34;
+    h = make_button("Add to Custom Pack", 6, y, 244, 28, pane, IDC_S_ADD_CUSTOM);
+    scroll_track(pane, h); y += 34;
+    h = make_button("Add GBA Exception", 6, y, 244, 28, pane, IDC_S_ADD_EXCEPTION);
+    scroll_track(pane, h); y += 36;
+    make_label_muted(g_app.local_pack_path && g_app.local_pack_path[0]
+                         ? g_app.local_pack_path : "No local pack selected",
+                     6, y, 244, 34, pane, IDC_S_LOCALPACK_LABEL);
 
-    make_label(g_app.local_pack_path && g_app.local_pack_path[0] ? g_app.local_pack_path
-                                                                 : "No local pack selected",
-               14, y + 36, 220, 40, pane, IDC_S_LOCALPACK_LABEL);
+    g_app.scroll_bar = make_control(L"SCROLLBAR", L"",
+                                    WS_CHILD | SBS_VERT, 262, 2, 14,
+                                    g_app.pane_h - 4, pane, IDC_S_LEFTSCROLL);
 
-    /* Preview + crop controls. */
+    /* Center column: preview and crop. */
+    int cx = 284;
+    make_heading("Preview", cx, 2, 420, 22, pane);
+    /* Python preview label requests a huge height and fills the column,
+     * pushing info/crop below the fold at the default window size. */
+    int preview_h = g_app.pane_h - 34;
+    if (preview_h < 200) preview_h = 200;
     make_control(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
-                 290, 40, 430, 300, pane, IDC_S_PREVIEW);
-    make_label("Crop", 290, 356, 430, 20, pane, -1);
-    const char *labels[] = {"Zoom", "Move X", "Move Y"};
-    int ids[] = {IDC_S_ZOOM, IDC_S_MOVEX, IDC_S_MOVEY};
-    for (int i = 0; i < 3; i++) {
-        int x = 290 + i * 147;
-        make_label(labels[i], x, 382, 130, 18, pane, -1);
-        HWND slider = make_control(L"msctls_trackbar32", L"",
-                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_AUTOTICKS,
-                                   x, 402, 130, 28, pane, ids[i]);
-        if (i == 0) {
-            SendMessageW(slider, TBM_SETRANGEMIN, TRUE, 100);
-            SendMessageW(slider, TBM_SETRANGEMAX, TRUE, 300);
-            SendMessageW(slider, TBM_SETPOS, TRUE, 100);
-        } else {
-            SendMessageW(slider, TBM_SETRANGEMIN, TRUE, 0);
-            SendMessageW(slider, TBM_SETRANGEMAX, TRUE, 200);
-            SendMessageW(slider, TBM_SETPOS, TRUE, 100);
+                 cx, 30, 420, preview_h, pane, IDC_S_PREVIEW);
+    int info_y = 38 + preview_h;
+    make_label_muted("", cx, info_y, 420, 20, pane, IDC_S_PREVIEW_INFO);
+    make_control(L"msctls_progress32", L"", WS_CHILD | PBS_MARQUEE,
+                 cx, info_y + 24, 240, 16, pane, IDC_S_LOADBAR);
+    make_heading("Crop", cx, info_y + 52, 420, 22, pane);
+    struct { const char *label; int slider_id; int value_id; int lo; int hi; int pos; } crops[] = {
+        {"Zoom", IDC_S_ZOOM, IDC_S_ZOOM_VAL, 100, 300, 100},
+        {"Move X", IDC_S_MOVEX, IDC_S_MOVEX_VAL, 0, 200, 100},
+        {"Move Y", IDC_S_MOVEY, IDC_S_MOVEY_VAL, 0, 200, 100},
+    };
+    for (size_t i = 0; i < sizeof(crops) / sizeof(crops[0]); i++) {
+        int bx = cx + (int)i * 147;
+        make_label(crops[i].label, bx, info_y + 80, 70, 18, pane, -1);
+        make_label(i == 0 ? "1.00" : "0", bx + 90, info_y + 80, 50, 18, pane, crops[i].value_id);
+        make_trackbar(pane, crops[i].slider_id, bx, info_y + 100, 135,
+                      crops[i].lo, crops[i].hi, crops[i].pos);
+    }
+
+    /* Right column: search results gallery. */
+    int rx = 728;
+    make_heading("Search Results", rx, 2, 380, 22, pane);
+    HWND results = make_control(L"LISTBOX", L"",
+                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER |
+                                LBS_NOTIFY | LBS_HASSTRINGS | WS_VSCROLL | LBS_OWNERDRAWFIXED,
+                                rx, 30, 382, g_app.pane_h - 34, pane, IDC_S_RESULTS);
+    SendMessageW(results, LB_SETITEMHEIGHT, 0, 104);
+}
+
+static HWND make_trackbar(HWND parent, int id, int x, int y, int w,
+                          int range_min, int range_max, int pos) {
+    HWND slider = make_control(L"msctls_trackbar32", L"",
+                               WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                               x, y, w, 24, parent, id);
+    SendMessageW(slider, TBM_SETRANGEMIN, TRUE, range_min);
+    SendMessageW(slider, TBM_SETRANGEMAX, TRUE, range_max);
+    SendMessageW(slider, TBM_SETPOS, TRUE, pos);
+    return slider;
+}
+
+static const char *const REGION_NAMES[4] = {"USA", "Europe", "Japan", "Other"};
+
+/* Keeps the GBA checkboxes and the Search priority list in sync with the
+ * shared region_order/region_enabled state. */
+static void sync_region_ui(void) {
+    static const int check_ids[4] = {IDC_B_REGION_USA, IDC_B_REGION_EU,
+                                     IDC_B_REGION_JP, IDC_B_REGION_OTHER};
+    for (int i = 0; i < 4; i++) {
+        HWND check = GetDlgItem(g_app.panes[0], check_ids[i]);
+        if (check) {
+            SendMessageW(check, BM_SETCHECK,
+                         g_app.region_enabled[i] ? BST_CHECKED : BST_UNCHECKED, 0);
+        }
+        g_app.region_selected[i] = g_app.region_enabled[i];
+    }
+    static const int list_specs[2][2] = {{1, IDC_S_REGION_LIST}, {0, IDC_B_REGION_LIST}};
+    for (int li = 0; li < 2; li++) {
+        HWND list = GetDlgItem(g_app.panes[list_specs[li][0]], list_specs[li][1]);
+        if (!list) continue;
+        SendMessageW(list, LB_RESETCONTENT, 0, 0);
+        for (int pos = 0; pos < 4; pos++) {
+            int idx = g_app.region_order[pos];
+            char text[48];
+            snprintf(text, sizeof(text), "[%c] %s",
+                     g_app.region_enabled[idx] ? 'x' : ' ', REGION_NAMES[idx]);
+            wchar_t *wide = utf8_to_wide(text);
+            if (wide) {
+                LRESULT item = SendMessageW(list, LB_ADDSTRING, 0, (LPARAM)wide);
+                if (item != LB_ERR) {
+                    SendMessageW(list, LB_SETITEMDATA, (WPARAM)item, (LPARAM)(intptr_t)idx);
+                }
+                free(wide);
+            }
         }
     }
-    make_label("Search Results", 750, 40, 380, 20, pane, -1);
-    make_control(L"LISTBOX", L"",
-                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | LBS_NOTIFY | LBS_HASSTRINGS | WS_VSCROLL,
-                 750, 64, 380, 300, pane, IDC_S_RESULTS);
 }
 
 static void build_gba_pane(HWND pane) {
-    int y = 14;
-    make_label("Artwork Source", 14, y, 240, 20, pane, -1); y += 24;
-    HWND provider = make_combo(14, y, 240, pane, IDC_B_PROVIDER);
+    int y = 2;
+    HWND h;
+    h = make_heading("Pack Options", 6, y, 244, 22, pane); gba_scroll_track(pane, h); y += 30;
+    h = make_label("Artwork Source", 6, y, 244, 18, pane, -1); gba_scroll_track(pane, h); y += 22;
+    HWND provider = make_combo(6, y, 244, pane, IDC_B_PROVIDER);
     combo_add(provider, "Libretro");
     combo_add(provider, "Local Pack");
     combo_add(provider, "TheGamesDB");
     combo_add(provider, "ScreenScraper");
     combo_add(provider, "IGDB");
     SendMessageW(provider, CB_SETCURSEL, 0, 0);
+    gba_scroll_track(pane, provider);
     y += 34;
-    make_label("Artwork Type", 14, y, 240, 20, pane, -1); y += 24;
-    HWND source = make_combo(14, y, 240, pane, IDC_B_SOURCE);
+    h = make_label("Artwork Type", 6, y, 244, 18, pane, -1); gba_scroll_track(pane, h); y += 22;
+    HWND source = make_combo(6, y, 244, pane, IDC_B_SOURCE);
     combo_add(source, "Box Art");
     combo_add(source, "Gameplay Screenshot");
     combo_add(source, "Title Screen");
     SendMessageW(source, CB_SETCURSEL, 0, 0);
+    gba_scroll_track(pane, source);
     y += 38;
-    make_label("ROM Regions", 14, y, 240, 20, pane, -1); y += 24;
+    h = make_label("Local Pack", 6, y, 244, 18, pane, -1); gba_scroll_track(pane, h); y += 22;
+    h = make_button("Choose Folder…", 6, y, 244, 28, pane, IDC_B_LOCALPACK_BTN); gba_scroll_track(pane, h);
+    y += 36;
+    h = make_label_muted(g_app.local_pack_path && g_app.local_pack_path[0]
+                         ? g_app.local_pack_path : "No local pack selected",
+                         6, y, 244, 34, pane, IDC_B_LOCALPACK_LABEL); gba_scroll_track(pane, h); y += 40;
+    h = make_label("Thumbnail Size", 6, y, 244, 18, pane, -1); gba_scroll_track(pane, h); y += 22;
+    HWND size_combo = make_combo(6, y, 244, pane, IDC_B_SIZE);
+    combo_add(size_combo, "80x80");
+    combo_add(size_combo, "120x80");
+    SendMessageW(size_combo, CB_SETCURSEL, 0, 0);
+    gba_scroll_track(pane, size_combo);
+    y += 38;
+    /* Native checkboxes kept for this group on purpose. */
+    h = make_control(L"BUTTON", L"Build exceptions only",
+                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                     6, y, 244, 22, pane, IDC_B_EXC_ONLY); gba_scroll_track(pane, h);
+    y += 36;
+    h = make_button("Build Pack", 6, y, 244, 34, pane, IDC_B_BUILD); gba_scroll_track(pane, h);
+    y += 42;
+    HWND cancel = make_button("Cancel Build", 6, y, 244, 32, pane, IDC_B_CANCEL);
+    ShowWindow(cancel, SW_HIDE);
+    gba_scroll_track(pane, cancel);
+    y += 48;
+    h = make_heading("Regions", 6, y, 244, 22, pane); gba_scroll_track(pane, h); y += 28;
+    h = make_label("Game Regions", 6, y, 244, 18, pane, -1); gba_scroll_track(pane, h); y += 22;
     const char *region_names[] = {"USA", "Europe", "Japan", "Other"};
     int region_ids[] = {IDC_B_REGION_USA, IDC_B_REGION_EU, IDC_B_REGION_JP, IDC_B_REGION_OTHER};
     for (int i = 0; i < 4; i++) {
         wchar_t *wide = utf8_to_wide(region_names[i]);
         HWND check = make_control(L"BUTTON", wide ? wide : L"",
                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                                  14, y, 240, 22, pane, region_ids[i]);
+                                  6, y, 244, 22, pane, region_ids[i]);
         free(wide);
-        SendMessageW(check, BM_SETCHECK, BST_CHECKED, 0);
+        SendMessageW(check, BM_SETCHECK,
+                     g_app.region_enabled[i] ? BST_CHECKED : BST_UNCHECKED, 0);
+        gba_scroll_track(pane, check);
         y += 24;
     }
-    y += 8;
-    HWND exc_only = make_control(L"BUTTON", L"Exceptions only",
-                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                                 14, y, 240, 22, pane, IDC_B_EXC_ONLY);
-    (void)exc_only;
-    y += 34;
-    make_label("Thumbnail Size", 14, y, 240, 20, pane, -1); y += 24;
-    HWND size_combo = make_combo(14, y, 240, pane, IDC_B_SIZE);
-    combo_add(size_combo, "80x80");
-    combo_add(size_combo, "120x80");
-    SendMessageW(size_combo, CB_SETCURSEL, 0, 0);
-    y += 44;
-    make_button("Build GBA Pack", 14, y, 240, 36, pane, IDC_B_BUILD);
-    y += 48;
-    HWND cancel = make_button("Cancel", 14, y, 240, 32, pane, IDC_B_CANCEL);
-    EnableWindow(cancel, FALSE);
-    make_label("Builds a complete GBA thumbnail pack from the No-Intro library. "
-               "Artwork is fetched from the selected provider (Libretro by default) "
-               "and written as kernel BMPs under the output folder.",
-               290, 14, 700, 60, pane, -1);
-}
+    y += 2;
+    h = make_label("Artwork Priority", 6, y, 244, 18, pane, -1); gba_scroll_track(pane, h); y += 20;
+    HWND region_list = make_control(L"LISTBOX", L"",
+                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL |
+                                    LBS_NOTIFY | LBS_HASSTRINGS,
+                                    6, y, 130, 76, pane, IDC_B_REGION_LIST);
+    gba_scroll_track(pane, region_list);
+    h = make_button("Move Up", 144, y, 106, 22, pane, IDC_B_REGION_UP); gba_scroll_track(pane, h);
+    h = make_button("Move Down", 144, y + 26, 106, 22, pane, IDC_B_REGION_DOWN); gba_scroll_track(pane, h);
+    h = make_button("Toggle Region", 144, y + 52, 106, 22, pane, IDC_B_REGION_TOGGLE); gba_scroll_track(pane, h);
 
+    g_app.gba_scroll_bar = make_control(L"SCROLLBAR", L"",
+                                        WS_CHILD | SBS_VERT, 262, 2, 14,
+                                        g_app.pane_h - 4, pane, IDC_B_LEFTSCROLL);
+
+    /* Center column: preview and crop. */
+    int cx = 274;
+    make_heading("Preview", cx, 2, 340, 22, pane);
+    make_control(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
+                 cx, 30, 340, 210, pane, IDC_B_PREVIEW);
+    g_app.gba_preview_info = make_label_muted(
+        "Change an artwork option or click\nRefresh Preview.",
+        cx, 248, 340, 36, pane, IDC_B_PREVIEW_INFO);
+    HWND loading = make_control(L"msctls_progress32", L"",
+                                WS_CHILD | PBS_MARQUEE,
+                                cx, 288, 180, 16, pane, IDC_B_LOADBAR);
+    SendMessageW(loading, PBM_SETBKCOLOR, 0, (LPARAM)THEME_FIELD);
+    SendMessageW(loading, PBM_SETBARCOLOR, 0, (LPARAM)THEME_ACCENT);
+    (void)loading;
+    make_heading("Preview Crop", cx, 316, 340, 22, pane);
+    struct { const char *label; int slider_id; int value_id; int lo; int hi; int pos; } crops[] = {
+        {"Zoom", IDC_B_ZOOM, IDC_B_ZOOM_VAL, 100, 300, 100},
+        {"Move X", IDC_B_MOVEX, IDC_B_MOVEX_VAL, 0, 200, 100},
+        {"Move Y", IDC_B_MOVEY, IDC_B_MOVEY_VAL, 0, 200, 100},
+    };
+    int cy = 344;
+    for (size_t i = 0; i < sizeof(crops) / sizeof(crops[0]); i++) {
+        make_label(crops[i].label, cx, cy, 120, 18, pane, -1);
+        make_label(i == 0 ? "1.00" : "0", cx + 240, cy, 100, 18, pane, crops[i].value_id);
+        make_trackbar(pane, crops[i].slider_id, cx, cy + 20, 340,
+                      crops[i].lo, crops[i].hi, crops[i].pos);
+        cy += 58;
+    }
+    make_button("Refresh Preview", cx, cy + 4, 340, 32, pane, IDC_B_REFRESH_PREVIEW);
+
+    /* Right column: build progress. */
+    int rx = 632;
+    make_heading("Build Progress", rx, 2, 460, 22, pane);
+    HWND bar = make_control(L"msctls_progress32", L"",
+                            WS_CHILD | PBS_SMOOTH,
+                            rx, 34, 460, 18, pane, IDC_B_PROGRESSBAR);
+    SendMessageW(bar, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
+    SendMessageW(bar, PBM_SETBKCOLOR, 0, (LPARAM)THEME_FIELD);
+    SendMessageW(bar, PBM_SETBARCOLOR, 0, (LPARAM)THEME_ACCENT);
+    ShowWindow(bar, SW_HIDE);
+    g_app.gba_status_label = make_label_muted("Ready to build.", rx, 62, 460, 44,
+                                              pane, IDC_B_STATUSLBL);
+    g_app.gba_output_label = make_label_muted("", rx, 114, 460, 40,
+                                              pane, IDC_B_OUTPUTLBL);
+}
 static void build_custom_pane(HWND pane) {
-    make_label("Custom Art entries", 14, 14, 500, 20, pane, -1);
-    make_control(L"LISTBOX", L"",
-                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | LBS_NOTIFY | LBS_HASSTRINGS | WS_VSCROLL,
-                 14, 40, 560, 320, pane, IDC_C_LIST);
-    make_label("Name", 20, 376, 60, 20, pane, -1);
-    make_control(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER,
-                 84, 374, 240, 24, pane, IDC_C_NAME);
-    HWND size_combo = make_combo(334, 374, 110, pane, IDC_C_SIZE);
+    make_heading("Artwork Entries", 6, 2, 600, 22, pane);
+    make_label_muted("Add artwork for games found on your SD card. 'Mirrored' preserves full game library paths; "
+                     "'Custom' uses a single folder with a 255 total file limit.",
+                     6, 30, 1100, 36, pane, -1);
+
+    /* Left: entries list with column headings. */
+    static const char *const custom_titles[] = {"Artwork name", "System", "Size", "Image"};
+    static const int custom_widths[] = {189, 90, 63, 108};
+    make_listview(pane, IDC_C_LIST, 6, 72, 470, g_app.pane_h - 72 - 58,
+                  custom_titles, custom_widths, 4);
+
+    /* Middle action column. */
+    int ax = 500;
+    int ay = 72;
+    make_button("Scan SD Card…", ax, ay, 190, 32, pane, IDC_C_SCAN); ay += 44;
+    HWND scan_cancel = make_button("Cancel Scan", ax, ay, 190, 28, pane, IDC_C_SCAN_CANCEL);
+    ShowWindow(scan_cancel, SW_HIDE); ay += 36;
+    make_button("Add ROMs…", ax, ay, 190, 28, pane, IDC_C_ADD_ROMS); ay += 36;
+    make_button("Add Name…", ax, ay, 190, 28, pane, IDC_C_ADD_NAME); ay += 36;
+    make_button("Set Image…", ax, ay, 190, 28, pane, IDC_C_SET_IMAGE); ay += 36;
+    make_button("Remove Selected", ax, ay, 190, 28, pane, IDC_C_REMOVE); ay += 36;
+    make_button("Clear All", ax, ay, 190, 28, pane, IDC_C_CLEAR_ALL); ay += 44;
+    make_label("Thumbnail Size", ax, ay, 190, 18, pane, -1); ay += 22;
+    HWND size_combo = make_combo(ax, ay, 190, pane, IDC_C_SIZE);
     combo_add(size_combo, "80x80");
     combo_add(size_combo, "120x80");
     SendMessageW(size_combo, CB_SETCURSEL, 0, 0);
-    make_button("Add Name", 454, 372, 120, 28, pane, IDC_C_ADD_NAME);
-    make_button("Remove Selected", 20, 412, 180, 28, pane, IDC_C_REMOVE);
-    make_label("Output Layout", 220, 412, 110, 20, pane, -1);
-    HWND layout = make_combo(334, 412, 140, pane, IDC_C_LAYOUT);
+    ay += 38;
+    make_label("Name (Custom)", ax, ay, 190, 18, pane, -1); ay += 22;
+    make_control(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER,
+                 ax, ay, 190, 24, pane, IDC_C_NAME);
+    ay += 34;
+    make_label("Output Layout", ax, ay, 190, 18, pane, -1); ay += 22;
+    HWND layout = make_combo(ax, ay, 190, pane, IDC_C_LAYOUT);
     combo_add(layout, "Mirrored");
     combo_add(layout, "Custom");
     SendMessageW(layout, CB_SETCURSEL, 0, 0);
-    make_label("System Filter", 20, 452, 120, 20, pane, -1);
-    HWND filter_combo = make_combo(150, 452, 220, pane, IDC_C_SYSTEM_FILTER);
+    ay += 34;
+    make_label_muted("Mirrored artwork follows\ngame library paths.\nCustom artwork uses\none folder and supports\nup to 255 files.",
+                     ax, ay, 190, 88, pane, -1);
+    ay += 96;
+    make_button("Apply Name", ax, ay, 190, 28, pane, IDC_C_APPLY_NAME);
+
+    /* Right column: entry preview and crop. */
+    int rx = 714;
+    make_heading("Entry Preview", rx, 72, 340, 22, pane);
+    /* Python preview label fills the column (pack_propagate False with a
+     * large requested size), pushing info/crop below the fold by default. */
+    int entry_preview_h = g_app.pane_h - 158;
+    if (entry_preview_h < 200) entry_preview_h = 200;
+    make_control(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
+                 rx, 100, 390, entry_preview_h, pane, IDC_C_PREVIEW);
+    int entry_info_y = 108 + entry_preview_h;
+    g_app.custom_preview_info = make_label_muted(
+        "Select an entry to preview its image.", rx, entry_info_y, 390, 36, pane, IDC_C_PREVIEW_INFO);
+    struct { const char *label; int slider_id; int value_id; int lo; int hi; int pos; } crops[] = {
+        {"Zoom", IDC_C_ZOOM, IDC_C_ZOOM_VAL, 100, 300, 100},
+        {"Move X", IDC_C_MOVEX, IDC_C_MOVEX_VAL, 0, 200, 100},
+        {"Move Y", IDC_C_MOVEY, IDC_C_MOVEY_VAL, 0, 200, 100},
+    };
+    for (size_t i = 0; i < sizeof(crops) / sizeof(crops[0]); i++) {
+        int bx = rx + (int)i * 132;
+        make_label(crops[i].label, bx, entry_info_y + 48, 60, 18, pane, -1);
+        make_label(i == 0 ? "1.00" : "0", bx + 60, entry_info_y + 48, 50, 18, pane, crops[i].value_id);
+        make_trackbar(pane, crops[i].slider_id, bx, entry_info_y + 68, 120,
+                      crops[i].lo, crops[i].hi, crops[i].pos);
+    }
+
+    /* Footer: build button and system filter. */
+    int fy = g_app.pane_h - 46;
+    make_button("Build Pack", 6, fy, 130, 32, pane, IDC_C_BUILD);
+    make_label("For", 144, fy + 6, 24, 18, pane, -1);
+    HWND filter_combo = make_combo(172, fy, 200, pane, IDC_C_SYSTEM_FILTER);
     combo_add(filter_combo, "All");
     SendMessageW(filter_combo, CB_SETCURSEL, 0, 0);
-    make_button("Build Art Pack", 390, 448, 184, 32, pane, IDC_C_BUILD);
-
-    /* SD scan controls (right column). */
-    int x = 620;
-    make_label("Scan SD Card", x, 14, 400, 22, pane, -1);
-    make_label("Artwork Type", x, 44, 200, 20, pane, -1);
-    HWND source = make_combo(x, 68, 300, pane, IDC_C_SCAN_SOURCE);
-    combo_add(source, "Box Art");
-    combo_add(source, "Gameplay Screenshot");
-    combo_add(source, "Title Screen");
-    SendMessageW(source, CB_SETCURSEL, 0, 0);
-    HWND c80 = make_control(L"BUTTON", L"Square, 80x80",
-                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                            x, 108, 240, 22, pane, IDC_C_SCAN_80);
-    SendMessageW(c80, BM_SETCHECK, BST_CHECKED, 0);
-    HWND c120 = make_control(L"BUTTON", L"Wide, 120x80",
-                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                             x, 134, 240, 22, pane, IDC_C_SCAN_120);
-    SendMessageW(c120, BM_SETCHECK, 0, 0);
-    HWND cgba = make_control(L"BUTTON", L"Include Game Boy Advance files",
-                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                             x, 164, 320, 22, pane, IDC_C_SCAN_GBA);
-    (void)cgba;
-    HWND chash = make_control(L"BUTTON", L"Use ROM hashes if name searches fail (slower; reads ROM files)",
-                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                              x, 192, 420, 22, pane, IDC_C_SCAN_HASH);
-    (void)chash;
-    HWND caut = make_control(L"BUTTON", L"Try fallback providers automatically if artwork cannot be downloaded",
-                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                             x, 220, 480, 22, pane, IDC_C_SCAN_AUTO);
-    (void)caut;
-    make_button("Scan SD Card...", x, 256, 200, 34, pane, IDC_C_SCAN);
-    HWND cancel = make_button("Cancel Scan", x + 214, 256, 140, 34, pane, IDC_C_SCAN_CANCEL);
-    EnableWindow(cancel, FALSE);
-    make_button("Choose Local Pack...", x, 306, 240, 30, pane, IDC_C_LOCALPACK);
-    make_label("Search order: Libretro -> TheGamesDB -> ScreenScraper -> IGDB. "
-               "Mirrored artwork follows ROM folders under IMGS and IMGS2.",
-               x, 350, 500, 44, pane, -1);
 }
 
 static void build_exceptions_pane(HWND pane) {
-    make_label("GBA Exceptions", 14, 14, 400, 22, pane, -1);
-    make_control(L"LISTBOX", L"",
-                 WS_CHILD | WS_VISIBLE | WS_BORDER | LBS_HASSTRINGS | WS_VSCROLL,
-                 14, 44, 800, 300, pane, IDC_X_LIST);
-    make_label("Exceptions pin a specific provider/comment crop for a GBA title. "
-               "Add them from the Search tab while the intended artwork is selected.",
-               14, 360, 800, 44, pane, IDC_X_NOTE);
+    make_heading("Per-game Exceptions", 6, 2, 600, 22, pane);
+    static const char *const exc_titles[] = {"Game", "Size", "Source", "Artwork"};
+    static const int exc_widths[] = {370, 109, 174, 435};
+    make_listview(pane, IDC_X_LIST, 6, 34, 1108, g_app.pane_h - 34 - 48,
+                  exc_titles, exc_widths, 4);
+    make_button("Remove Selected", 6, g_app.pane_h - 42, 1108, 32, pane, IDC_X_REMOVE);
 }
 
 static void build_esv_pane(HWND pane) {
-    make_label("ESV <-> SAV Conversion", 14, 14, 500, 22, pane, -1);
-    make_label("SAVER folder", 14, 48, 100, 20, pane, -1);
+    make_heading("Jagoomba Color Save Converter", 6, 2, 600, 22, pane);
+    make_label_muted("Scan SYSTEM\\SAVER for Jagoomba .esv archives and .sav files. "
+                     "ESV archives can contain multiple game saves. Extracted .sav "
+                     "files are placed beside their source .esv; .sav files need matching "
+                     "GB/GBC ROMs on the SD card to build an ESV archive. "
+                     "Existing archives are merged so other saves and savestates are kept. "
+                     "Select the files you want to convert; for SAV → ESV, you "
+                     "can also select one existing ESV archive to merge into.",
+                     6, 28, 1108, 54, pane, -1);
+    make_label("SAVER folder", 6, 90, 100, 20, pane, -1);
     make_control(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP,
-                 120, 46, 460, 24, pane, IDC_E_FOLDER);
-    make_button("Choose SD Root...", 592, 44, 160, 28, pane, IDC_E_BROWSE);
-    make_button("Refresh Scan", 764, 44, 140, 28, pane, IDC_E_REFRESH);
-    make_control(L"LISTBOX", L"",
-                 WS_CHILD | WS_VISIBLE | WS_BORDER | LBS_HASSTRINGS | WS_VSCROLL |
-                 LBS_NOTIFY | LBS_EXTENDEDSEL,
-                 14, 86, 890, 280, pane, IDC_E_LIST);
-    HWND sav_btn = make_button("Convert ESV -> SAV", 14, 384, 240, 32, pane, IDC_E_TO_SAV);
-    HWND esv_btn = make_button("Convert SAV -> ESV", 270, 384, 240, 32, pane, IDC_E_TO_ESV);
+                 112, 88, 700, 26, pane, IDC_E_FOLDER);
+    make_button("Choose SD Root…", 820, 86, 140, 28, pane, IDC_E_BROWSE);
+    make_button("Refresh Scan", 968, 86, 140, 28, pane, IDC_E_REFRESH);
+    static const char *const esv_titles[] = {"File", "Format", "Size"};
+    static const int esv_widths[] = {740, 185, 163};
+    make_listview(pane, IDC_E_LIST, 6, 122, 1108, g_app.pane_h - 122 - 52,
+                  esv_titles, esv_widths, 3);
+    int by = g_app.pane_h - 44;
+    HWND sav_btn = make_button("Convert ESV → SAV", 6, by, 170, 32, pane, IDC_E_TO_SAV);
+    HWND esv_btn = make_button("Convert SAV → ESV", 184, by, 170, 32, pane, IDC_E_TO_ESV);
     EnableWindow(sav_btn, FALSE);
     EnableWindow(esv_btn, FALSE);
-    make_label("SAVER folder not found; choose an SD card root.",
-               14, 430, 800, 40, pane, IDC_E_STATUS);
+    make_label_muted("Choose an SD card root and scan SYSTEM\\SAVER.",
+                     366, by + 6, 740, 20, pane, IDC_E_STATUS);
 }
 
 static void build_converter_pane(HWND pane) {
-    int y = 14;
-    make_label("Source", 14, y, 200, 20, pane, -1); y += 24;
-    make_button("Import Image...", 14, y, 220, 30, pane, IDC_I_IMPORT); y += 40;
-    make_label("No image imported.", 14, y, 240, 40, pane, IDC_I_SOURCE); y += 48;
-    make_label("Output Size", 14, y, 200, 20, pane, -1); y += 24;
-    HWND size_combo = make_combo(14, y, 220, pane, IDC_I_SIZE);
+    make_heading("Image to GBA BMP Converter", 6, 2, 700, 22, pane);
+    make_label_muted("Crop and position an image, then export a GBA-ready 16-bit BMP. "
+                     "Transparent areas use the\nkernel's black color key.",
+                     6, 28, 900, 36, pane, -1);
+    int y = 72;
+    make_heading("Source", 6, y, 252, 22, pane); y += 28;
+    make_button("Import Image…", 6, y, 252, 28, pane, IDC_I_IMPORT); y += 36;
+    make_label("No image imported.", 6, y, 252, 20, pane, IDC_I_SOURCE); y += 30;
+    make_label("Output Size", 6, y, 252, 18, pane, -1); y += 22;
+    HWND size_combo = make_combo(6, y, 180, pane, IDC_I_SIZE);
     combo_add(size_combo, "80x80");
     combo_add(size_combo, "120x80");
     SendMessageW(size_combo, CB_SETCURSEL, 0, 0);
-    y += 40;
-    make_label("Crop", 14, y, 200, 20, pane, -1); y += 24;
-    const char *labels[] = {"Zoom", "Move X", "Move Y"};
-    int ids[] = {IDC_I_ZOOM, IDC_I_MOVEX, IDC_I_MOVEY};
-    for (int i = 0; i < 3; i++) {
-        make_label(labels[i], 14, y, 200, 18, pane, -1); y += 20;
-        HWND slider = make_control(L"msctls_trackbar32", L"",
-                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_AUTOTICKS,
-                                   14, y, 220, 28, pane, ids[i]);
-        if (i == 0) {
-            SendMessageW(slider, TBM_SETRANGEMIN, TRUE, 100);
-            SendMessageW(slider, TBM_SETRANGEMAX, TRUE, 300);
-            SendMessageW(slider, TBM_SETPOS, TRUE, 100);
-        } else {
-            SendMessageW(slider, TBM_SETRANGEMIN, TRUE, 0);
-            SendMessageW(slider, TBM_SETRANGEMAX, TRUE, 200);
-            SendMessageW(slider, TBM_SETPOS, TRUE, 100);
-        }
-        y += 38;
+    y += 36;
+    make_heading("Crop", 6, y, 252, 22, pane); y += 30;
+    struct { const char *label; int slider_id; int value_id; int lo; int hi; int pos; } crops[] = {
+        {"Zoom", IDC_I_ZOOM, IDC_I_ZOOM_VAL, 100, 300, 100},
+        {"Move X", IDC_I_MOVEX, IDC_I_MOVEX_VAL, 0, 200, 100},
+        {"Move Y", IDC_I_MOVEY, IDC_I_MOVEY_VAL, 0, 200, 100},
+    };
+    for (size_t i = 0; i < sizeof(crops) / sizeof(crops[0]); i++) {
+        make_label(crops[i].label, 6, y, 60, 18, pane, -1);
+        make_label(i == 0 ? "1.00" : "0", 66, y, 60, 18, pane, crops[i].value_id);
+        make_trackbar(pane, crops[i].slider_id, 6, y + 20, 252,
+                      crops[i].lo, crops[i].hi, crops[i].pos);
+        y += 52;
     }
-    make_button("Reset Crop", 14, y, 220, 28, pane, IDC_I_RESET); y += 40;
-    make_button("Export .bmp...", 14, y, 220, 34, pane, IDC_I_EXPORT);
+    make_button("Reset Crop", 6, y, 122, 32, pane, IDC_I_RESET);
+    make_button("Export .bmp…", 136, y, 122, 32, pane, IDC_I_EXPORT);
+
+    make_heading("Preview", 274, 72, 400, 22, pane);
     make_control(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
-                 290, 40, 430, 300, pane, IDC_I_PREVIEW);
-    make_label("Import an image to begin.", 290, 356, 500, 40, pane, IDC_I_INFO);
+                 274, 98, 834, g_app.pane_h - 98 - 14, pane, IDC_I_PREVIEW);
+}
+
+static HWND make_settings_edit(HWND pane, int id, int x, int y, int w, int password) {
+    DWORD style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL;
+    if (password) style |= ES_PASSWORD;
+    return make_control(L"EDIT", L"", style, x, y, w, 26, pane, id);
 }
 
 static void build_settings_pane(HWND pane) {
-    int y = 14;
-    make_label("Provider Credentials", 14, y, 400, 22, pane, -1); y += 30;
-    struct { const char *label; int id; } fields[] = {
-        {"TheGamesDB API key", IDC_SET_TGDB},
-        {"ScreenScraper Developer ID", IDC_SET_SS_ID},
-        {"ScreenScraper Developer Password", IDC_SET_SS_PASS},
-        {"ScreenScraper Username (optional)", IDC_SET_SS_USER},
-        {"ScreenScraper Password (optional)", IDC_SET_SS_USERPASS},
-        {"IGDB Client ID", IDC_SET_IGDB_ID},
-        {"IGDB Client Secret", IDC_SET_IGDB_SECRET},
-        {"IGDB Access Token (legacy)", IDC_SET_IGDB_TOKEN},
-    };
-    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
-        make_label(fields[i].label, 14, y, 320, 20, pane, -1); y += 22;
-        DWORD style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL;
-        if (strstr(fields[i].label, "Password") || strstr(fields[i].label, "Secret") ||
-            strstr(fields[i].label, "Token") || strstr(fields[i].label, "API key")) {
-            style |= ES_PASSWORD;
-        }
-        make_control(L"EDIT", L"", style, 14, y, 420, 24, pane, fields[i].id);
-        y += 34;
-    }
-    make_button("Test TheGamesDB", 14, y, 150, 28, pane, IDC_SET_TEST_TGDB);
-    make_button("Test ScreenScraper", 174, y, 170, 28, pane, IDC_SET_TEST_SS);
-    make_button("Test IGDB", 354, y, 130, 28, pane, IDC_SET_TEST_IGDB);
-    y += 48;
-    make_label("Local Artwork Pack", 14, y, 400, 20, pane, -1); y += 24;
-    make_control(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP,
-                 14, y, 420, 24, pane, IDC_SET_LOCALPACK);
-    make_button("Browse...", 444, y, 120, 26, pane, IDC_SET_LOCALPACK_BROWSE);
+    make_heading("Provider Credentials", 6, 2, 500, 22, pane);
+    int y = 36;
+    make_label("Local pack folder", 6, y + 4, 256, 18, pane, -1);
+    make_settings_edit(pane, IDC_SET_LOCALPACK, 264, y, 486, 0);
+    make_button("Browse", 762, y - 2, 120, 28, pane, IDC_SET_LOCALPACK_BROWSE);
     y += 36;
-    HWND prio = make_control(L"BUTTON", L"Prefer matching local-pack art over caches and online results",
-                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                             14, y, 560, 22, pane, IDC_SET_LOCAL_PRIORITY);
-    (void)prio;
-    y += 40;
-    make_button("Save Settings", 14, y, 180, 34, pane, IDC_SET_SAVE);
+    make_control(L"BUTTON", L"Prefer local-pack matches over cached or online artwork",
+                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                 264, y, 560, 22, pane, IDC_SET_LOCAL_PRIORITY);
+    y += 36;
+    make_label("IGDB Client ID", 6, y + 4, 256, 18, pane, -1);
+    make_settings_edit(pane, IDC_SET_IGDB_ID, 264, y, 486, 0);
+    y += 36;
+    make_label("IGDB Client Secret", 6, y + 4, 256, 18, pane, -1);
+    make_settings_edit(pane, IDC_SET_IGDB_SECRET, 264, y, 366, 1);
+    make_button("Show", 638, y - 2, 80, 28, pane, IDC_SET_SHOW_IGDB_SECRET);
+    make_button("Test Credentials", 762, y - 2, 160, 28, pane, IDC_SET_TEST_IGDB);
+    y += 36;
+    make_label("TheGamesDB API key", 6, y + 4, 256, 18, pane, -1);
+    make_settings_edit(pane, IDC_SET_TGDB, 264, y, 366, 1);
+    make_button("Show", 638, y - 2, 80, 28, pane, IDC_SET_SHOW_TGDB);
+    make_button("Test Key", 762, y - 2, 160, 28, pane, IDC_SET_TEST_TGDB);
+    y += 36;
+    make_label("ScreenScraper developer ID", 6, y + 4, 256, 18, pane, -1);
+    make_settings_edit(pane, IDC_SET_SS_ID, 264, y, 486, 0);
+    make_button("Test Credentials", 762, y - 2, 160, 28, pane, IDC_SET_TEST_SS);
+    y += 36;
+    make_label("ScreenScraper developer password", 6, y + 4, 256, 18, pane, -1);
+    make_settings_edit(pane, IDC_SET_SS_PASS, 264, y, 366, 1);
+    make_button("Show", 638, y - 2, 80, 28, pane, IDC_SET_SHOW_SS_PASS);
+    y += 36;
+    make_label("ScreenScraper username (optional)", 6, y + 4, 256, 18, pane, -1);
+    make_settings_edit(pane, IDC_SET_SS_USER, 264, y, 486, 0);
+    y += 36;
+    make_label("ScreenScraper password (optional)", 6, y + 4, 256, 18, pane, -1);
+    make_settings_edit(pane, IDC_SET_SS_USERPASS, 264, y, 366, 1);
+    make_button("Show", 638, y - 2, 80, 28, pane, IDC_SET_SHOW_SS_PASS2);
+    y += 42;
+    make_label_muted("Fallback order: Libretro → TheGamesDB → ScreenScraper → IGDB. IGDB uses your Twitch Client ID\n"
+                     "and Secret; the app handles access tokens. ScreenScraper requires developer credentials.\n"
+                     "Account username and password are optional, but must be entered together. Providers without\n"
+                     "valid credentials or a matching system are skipped.",
+                     264, y, 708, 64, pane, -1);
+    y += 72;
+    make_button("Get TheGamesDB API key", 264, y, 190, 30, pane, IDC_SET_LINK_TGDB);
+    make_button("Get IGDB credentials", 462, y, 170, 30, pane, IDC_SET_LINK_IGDB);
+    make_button("ScreenScraper API access", 640, y, 200, 30, pane, IDC_SET_LINK_SS);
+    make_button("Save Settings", 848, y, 140, 30, pane, IDC_SET_SAVE);
+    g_app.settings_saved_label = make_label("", 996, y + 4, 30, 22, pane, -1);
+    if (g_app.settings_saved_label && g_theme_font_section) {
+        SendMessageW(g_app.settings_saved_label, WM_SETFONT,
+                     (WPARAM)g_theme_font_section, TRUE);
+    }
 }
 
 static LRESULT CALLBACK pane_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -2656,7 +4270,9 @@ static LRESULT CALLBACK pane_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
      * window; Win32 does not bubble them, so forward the ones the main
      * window proc handles. Without this every pane button is dead. */
     if (msg == WM_COMMAND || msg == WM_NOTIFY || msg == WM_HSCROLL ||
-        msg == WM_VSCROLL || msg == WM_DRAWITEM) {
+        msg == WM_VSCROLL || msg == WM_DRAWITEM ||
+        msg == WM_CTLCOLOREDIT || msg == WM_CTLCOLORLISTBOX ||
+        msg == WM_CTLCOLORSTATIC || msg == WM_CTLCOLORBTN) {
         HWND parent = GetParent(hwnd);
         if (parent) return SendMessageW(parent, msg, wp, lp);
     }
@@ -2677,7 +4293,8 @@ static void fill_settings_controls(void) {
         {IDC_SET_LOCALPACK, &g_app.local_pack_path},
     };
     for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
-        set_text(GetDlgItem(pane, fields[i].id), *fields[i].slot ? *fields[i].slot : "");
+        HWND edit = GetDlgItem(pane, fields[i].id);
+        if (edit) set_text(edit, *fields[i].slot ? *fields[i].slot : "");
     }
     const DssccJson *root = g_app.settings_root;
     int prio = root && dsscc_json_get(root, "local_pack_priority") &&
@@ -2701,7 +4318,9 @@ static void read_settings_controls(void) {
         {IDC_SET_LOCALPACK, &g_app.local_pack_path},
     };
     for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
-        char *value = get_text(GetDlgItem(pane, fields[i].id));
+        HWND edit = GetDlgItem(pane, fields[i].id);
+        if (!edit) continue;
+        char *value = get_text(edit);
         set_owned(fields[i].slot, value);
         free(value);
     }
@@ -2812,30 +4431,22 @@ static char **esv_selected_files(size_t *count_out) {
     *count_out = 0;
     HWND list = GetDlgItem(g_app.panes[4], IDC_E_LIST);
     if (!list) return NULL;
-    int total = (int)SendMessageW(list, LB_GETCOUNT, 0, 0);
-    if (total <= 0) return NULL;
-    int *selected = malloc((size_t)total * sizeof(int));
-    if (!selected) return NULL;
-    int count = (int)SendMessageW(list, LB_GETSELITEMS, (WPARAM)total, (LPARAM)selected);
-    if (count <= 0) {
+    size_t sel_count = 0;
+    int *selected = listview_selected_data(list, &sel_count);
+    if (sel_count == 0) {
         free(selected);
         return NULL;
     }
-    char **files = calloc((size_t)count, sizeof(char *));
+    char **files = calloc(sel_count, sizeof(char *));
     if (!files) {
         free(selected);
         return NULL;
     }
     size_t filled = 0;
-    for (int i = 0; i < count; i++) {
-        int len = (int)SendMessageW(list, LB_GETTEXTLEN, (WPARAM)selected[i], 0);
-        if (len < 0) continue;
-        wchar_t *wide = malloc(((size_t)len + 1) * sizeof(wchar_t));
-        if (!wide) continue;
-        SendMessageW(list, LB_GETTEXT, (WPARAM)selected[i], (LPARAM)wide);
-        char *utf8 = wide_to_utf8(wide);
-        free(wide);
-        if (utf8) files[filled++] = utf8;
+    for (size_t i = 0; i < sel_count; i++) {
+        int idx = selected[i];
+        if (idx < 0 || (size_t)idx >= g_app.esv_files_len) continue;
+        files[filled++] = xstrdup(g_app.esv_files[idx]);
     }
     free(selected);
     if (filled == 0) {
@@ -2872,7 +4483,9 @@ static void esv_update_buttons(void) {
 }
 
 typedef struct {
-    HWND list;
+    char **paths;
+    size_t len;
+    size_t cap;
     size_t esv_count;
     size_t sav_count;
 } EsvWalkCtx;
@@ -2886,12 +4499,27 @@ static int esv_walk_cb(void *ctx, const char *path, int is_dir) {
     if (!is_esv && !is_sav) return 0;
     if (is_esv) walk->esv_count++;
     else walk->sav_count++;
-    wchar_t *wide = utf8_to_wide(path);
-    if (wide) {
-        SendMessageW(walk->list, LB_ADDSTRING, 0, (LPARAM)wide);
-        free(wide);
+    if (walk->len == walk->cap) {
+        size_t nc = walk->cap ? walk->cap * 2 : 16;
+        char **grown = realloc(walk->paths, nc * sizeof(char *));
+        if (!grown) return 0;
+        walk->paths = grown;
+        walk->cap = nc;
     }
+    walk->paths[walk->len++] = xstrdup(path);
     return 0;
+}
+
+static void format_size_with_commas(long long size, char *out, size_t out_size) {
+    char digits[32];
+    snprintf(digits, sizeof(digits), "%lld", size);
+    size_t len = strlen(digits);
+    size_t wpos = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (i > 0 && (len - i) % 3 == 0 && wpos + 1 < out_size) out[wpos++] = ',';
+        if (wpos + 1 < out_size) out[wpos++] = digits[i];
+    }
+    out[wpos] = '\0';
 }
 
 static void refresh_esv_list(void) {
@@ -2901,11 +4529,45 @@ static void refresh_esv_list(void) {
     HWND folder_edit = GetDlgItem(pane, IDC_E_FOLDER);
     char *folder = folder_edit ? esv_trimmed(get_text(folder_edit)) : NULL;
     if (folder_edit && !folder) folder = xstrdup("");
-    SendMessageW(list, LB_RESETCONTENT, 0, 0);
+    for (size_t i = 0; i < g_app.esv_files_len; i++) free(g_app.esv_files[i]);
+    free(g_app.esv_files);
+    g_app.esv_files = NULL;
+    g_app.esv_files_len = 0;
+    if (list) ListView_DeleteAllItems(list);
     EsvWalkCtx walk = {0};
-    walk.list = list;
     int found = folder && folder[0] && esv_is_dir(folder);
     if (found) dsscc_walk_tree(folder, esv_walk_cb, &walk);
+    g_app.esv_files = walk.paths;
+    g_app.esv_files_len = walk.len;
+    if (list) {
+        for (size_t i = 0; i < walk.len; i++) {
+            const char *path = walk.paths[i];
+            const char *name = esv_base_name(path);
+            int is_esv = esv_has_suffix(path, ".esv");
+            LVITEMW item;
+            memset(&item, 0, sizeof(item));
+            item.mask = LVIF_TEXT | LVIF_PARAM;
+            item.lParam = (LPARAM)i;
+            item.iItem = (int)i;
+            item.iSubItem = 0;
+            wchar_t *wide = utf8_to_wide(name);
+            item.pszText = wide ? wide : L"";
+            ListView_InsertItem(list, &item);
+            free(wide);
+            int row = ListView_GetItemCount(list) - 1;
+            listview_set_text(list, row, 1, is_esv ? "ESV" : "SAV");
+            struct stat st;
+            char size_text[48];
+            if (stat(path, &st) == 0) {
+                char number[32];
+                format_size_with_commas((long long)st.st_size, number, sizeof(number));
+                snprintf(size_text, sizeof(size_text), "%s bytes", number);
+            } else {
+                snprintf(size_text, sizeof(size_text), "Unavailable");
+            }
+            listview_set_text(list, row, 2, size_text);
+        }
+    }
     if (!found) {
         set_text(GetDlgItem(pane, IDC_E_STATUS),
                  "SAVER folder not found; choose an SD card root.");
@@ -2916,6 +4578,7 @@ static void refresh_esv_list(void) {
         set_text(GetDlgItem(pane, IDC_E_STATUS), status);
     }
     free(folder);
+    listview_stretch_last_column(list);
     esv_update_buttons();
 }
 
@@ -3544,27 +5207,371 @@ static void start_esv_build(HWND owner) {
 /* ------------------------------------------------------------------ */
 
 static void select_tab(int index) {
+    g_app.cur_tab = index;
     SendMessageW(g_app.tabs, TCM_SETCURSEL, (WPARAM)index, 0);
     for (int i = 0; i < 7; i++) {
         ShowWindow(g_app.panes[i], i == index ? SW_SHOW : SW_HIDE);
     }
+    if (g_app.panes[index]) {
+        SetWindowPos(g_app.panes[index], HWND_TOP, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
+/* Decodes the embedded header logo (Python resizes it to 210x78). */
+static HBITMAP load_logo_bitmap(HINSTANCE instance) {
+    HRSRC res = FindResourceW(instance, MAKEINTRESOURCEW(IDR_LOGO_PNG), RT_RCDATA);
+    if (!res) return NULL;
+    HGLOBAL loaded = LoadResource(instance, res);
+    const uint8_t *data = (const uint8_t *)LockResource(loaded);
+    DWORD len = SizeofResource(instance, res);
+    if (!data || len == 0) return NULL;
+    DssccPixels src;
+    memset(&src, 0, sizeof(src));
+    if (dsscc_wic_decode(data, len, &src) != 0) return NULL;
+    DssccPixels resized;
+    memset(&resized, 0, sizeof(resized));
+    if (dsscc_resize_bilinear(&src, 210, 78, &resized) != 0) {
+        dsscc_pixels_free(&src);
+        return NULL;
+    }
+    dsscc_pixels_free(&src);
+    HDC screen_dc = GetDC(NULL);
+    BITMAPINFO info;
+    memset(&info, 0, sizeof(info));
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = 210;
+    info.bmiHeader.biHeight = -78;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    void *bits = NULL;
+    HBITMAP bitmap = CreateDIBSection(screen_dc, &info, DIB_RGB_COLORS, &bits, NULL, 0);
+    ReleaseDC(NULL, screen_dc);
+    if (!bitmap || !bits) {
+        if (bitmap) DeleteObject(bitmap);
+        dsscc_pixels_free(&resized);
+        return NULL;
+    }
+    uint8_t *dst = (uint8_t *)bits;
+    size_t count = (size_t)resized.width * resized.height;
+    for (size_t i = 0; i < count; i++) {
+        dst[i * 4] = resized.rgba[i * 4 + 2];
+        dst[i * 4 + 1] = resized.rgba[i * 4 + 1];
+        dst[i * 4 + 2] = resized.rgba[i * 4];
+        dst[i * 4 + 3] = resized.rgba[i * 4 + 3];
+    }
+    dsscc_pixels_free(&resized);
+    return bitmap;
+}
+
+static void theme_fill(HDC dc, const RECT *rc, COLORREF color) {
+    HBRUSH brush = CreateSolidBrush(color);
+    FillRect(dc, rc, brush);
+    DeleteObject(brush);
+}
+
+static void draw_theme_button(LPDRAWITEMSTRUCT dis) {
+    HDC dc = dis->hDC;
+    RECT rc = dis->rcItem;
+    HFONT old_font = (HFONT)SelectObject(dc, g_theme_font_normal);
+    wchar_t text[256];
+    GetWindowTextW(dis->hwndItem, text, 256);
+    int disabled = (dis->itemState & ODS_DISABLED) != 0;
+    /* BS_OWNERDRAW overlaps the type bits, so identify checkboxes by ID. */
+    int is_check = dis->CtlID == IDC_C_SCAN_80 || dis->CtlID == IDC_C_SCAN_120 ||
+                   dis->CtlID == IDC_C_SCAN_GBA || dis->CtlID == IDC_C_SCAN_HASH ||
+                   dis->CtlID == IDC_C_SCAN_AUTO || dis->CtlID == IDC_SET_LOCAL_PRIORITY;
+    if (is_check) {
+        int checked = (dis->itemState & ODS_CHECKED) != 0 ||
+                      SendMessageW(dis->hwndItem, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        theme_fill(dc, &rc, THEME_SURFACE);
+        int box = 13;
+        RECT box_rect = {rc.left + 1, (rc.top + rc.bottom - box) / 2,
+                         rc.left + 1 + box, (rc.top + rc.bottom - box) / 2 + box};
+        theme_fill(dc, &box_rect, disabled ? THEME_CONTROL : THEME_FIELD);
+        HBRUSH edge = CreateSolidBrush(RGB(143, 161, 181));
+        FrameRect(dc, &box_rect, edge);
+        DeleteObject(edge);
+        if (checked) {
+            HPEN pen = CreatePen(PS_SOLID, 2, THEME_TEXTMAIN);
+            HGDIOBJ old_pen = SelectObject(dc, pen);
+            POINT pts[3] = {{box_rect.left + 2, (box_rect.top + box_rect.bottom) / 2},
+                            {(box_rect.left + box_rect.right) / 2, box_rect.bottom - 3},
+                            {box_rect.right - 2, box_rect.top + 2}};
+            Polyline(dc, pts, 3);
+            SelectObject(dc, old_pen);
+            DeleteObject(pen);
+        }
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, disabled ? THEME_DISABLED : THEME_TEXT);
+        RECT text_rect = rc;
+        text_rect.left += 20;
+        DrawTextW(dc, text, -1, &text_rect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    } else {
+        int accent = theme_is_accent((int)dis->CtlID);
+        COLORREF bg = THEME_CONTROL;
+        if (accent) bg = THEME_ACCENT;
+        if (dis->itemState & ODS_SELECTED) bg = accent ? THEME_ACCENT_PRESS : THEME_PRESSED;
+        else if (dis->itemState & ODS_HOTLIGHT) bg = accent ? THEME_ACCENT_HOT : THEME_HOVER;
+        theme_fill(dc, &rc, bg);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, disabled ? THEME_DISABLED : THEME_TEXTMAIN);
+        DrawTextW(dc, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        if (dis->itemState & ODS_FOCUS) {
+            RECT focus_rect = rc;
+            InflateRect(&focus_rect, -3, -3);
+            SetTextColor(dc, THEME_TEXTMAIN);
+            DrawFocusRect(dc, &focus_rect);
+        }
+    }
+    SelectObject(dc, old_font);
+}
+
+static void draw_theme_tab(LPDRAWITEMSTRUCT dis) {
+    HDC dc = dis->hDC;
+    HFONT old_font = (HFONT)SelectObject(dc, g_theme_font_normal);
+    int selected = (int)SendMessageW(dis->hwndItem, TCM_GETCURSEL, 0, 0) == (int)dis->itemID;
+    COLORREF bg = selected ? THEME_SURFACE : THEME_BASE;
+    COLORREF fg = selected ? THEME_TEXTMAIN : THEME_TABFG;
+    if (!selected && (dis->itemState & ODS_HOTLIGHT)) {
+        bg = RGB(16, 28, 45);
+        fg = RGB(196, 208, 220);
+    }
+    theme_fill(dc, &dis->rcItem, bg);
+    wchar_t text[128];
+    TCITEMW item;
+    memset(&item, 0, sizeof(item));
+    item.mask = TCIF_TEXT;
+    item.pszText = text;
+    item.cchTextMax = 128;
+    TabCtrl_GetItem(dis->hwndItem, (int)dis->itemID, &item);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, fg);
+    RECT rc = dis->rcItem;
+    DrawTextW(dc, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    SelectObject(dc, old_font);
+}
+
+static void draw_gallery_item(LPDRAWITEMSTRUCT dis) {
+    HDC dc = dis->hDC;
+    RECT rc = dis->rcItem;
+    int selected = (dis->itemState & ODS_SELECTED) != 0;
+    theme_fill(dc, &rc, selected ? THEME_SELECTHDR : THEME_FIELD);
+    if (dis->itemID < 0) return;
+    HBITMAP bitmap = gallery_bitmap_for((size_t)dis->itemID);
+    if (bitmap) {
+        BITMAP info;
+        GetObjectW(bitmap, sizeof(info), &info);
+        HDC mem = CreateCompatibleDC(dc);
+        HGDIOBJ old = SelectObject(mem, bitmap);
+        int dx = rc.left + ((rc.right - rc.left) - 80) / 2;
+        SetStretchBltMode(dc, COLORONCOLOR);
+        StretchBlt(dc, dx, rc.top + 4, 80, 80, mem, 0, 0,
+                   info.bmWidth, info.bmHeight, SRCCOPY);
+        SelectObject(mem, old);
+        DeleteDC(mem);
+    }
+    wchar_t text[256];
+    SendMessageW(dis->hwndItem, LB_GETTEXT, (WPARAM)dis->itemID, (LPARAM)text);
+    HFONT old_font = (HFONT)SelectObject(dc, g_theme_font_small);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, selected ? THEME_TEXTMAIN : THEME_MUTED);
+    RECT caption = {rc.left + 4, rc.top + 86, rc.right - 4, rc.bottom - 2};
+    DrawTextW(dc, text, -1, &caption, DT_CENTER | DT_TOP | DT_WORDBREAK | DT_END_ELLIPSIS);
+    SelectObject(dc, old_font);
+    if (dis->itemState & ODS_FOCUS) {
+        RECT focus_rect = rc;
+        InflateRect(&focus_rect, -2, -2);
+        DrawFocusRect(dc, &focus_rect);
+    }
+}
+
+static HBRUSH theme_ctlcolor_static(HWND top_parent, HDC dc, HWND ctl) {
+    int on_base = GetParent(ctl) == top_parent;
+    COLORREF fg = THEME_TEXT;
+    if (ctl == g_app.hdr_title) fg = THEME_TEXTMAIN;
+    else if (ctl == g_app.hdr_subtitle || ctl == g_app.status) fg = THEME_SUB;
+    else if (ctl == g_app.hdr_version || ctl == g_app.hdr_version2) fg = THEME_VERSION;
+    else if (ctl == g_app.settings_saved_label) fg = RGB(101, 214, 138);
+    else if (!on_base) {
+        HFONT font = (HFONT)SendMessageW(ctl, WM_GETFONT, 0, 0);
+        if (font == g_theme_font_section) fg = THEME_TEXTMAIN;
+        else if (font == g_theme_font_muted) fg = THEME_MUTED;
+    }
+    SetTextColor(dc, fg);
+    SetBkColor(dc, on_base ? THEME_BASE : THEME_SURFACE);
+    return on_base ? g_app.brush_base : g_app.brush_surface;
+}
+
+static HWND make_listview(HWND parent, int id, int x, int y, int w, int h,
+                          const char *const *titles, const int *widths, int column_count) {
+    HWND list = make_control(L"SysListView32", L"",
+                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER |
+                             LVS_REPORT | LVS_SHOWSELALWAYS | WS_VSCROLL,
+                             x, y, w, h, parent, id);
+    if (!list) return NULL;
+    ListView_SetExtendedListViewStyle(list, LVS_EX_FULLROWSELECT);
+    ListView_SetBkColor(list, THEME_FIELD);
+    ListView_SetTextBkColor(list, THEME_FIELD);
+    ListView_SetTextColor(list, THEME_TEXTFIELD);
+    SetWindowTheme(list, L"DarkMode_ItemsView", NULL);
+    for (int i = 0; i < column_count; i++) {
+        LVCOLUMNW column;
+        memset(&column, 0, sizeof(column));
+        column.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
+        column.fmt = HDF_CENTER | HDF_STRING;
+        column.cx = widths[i];
+        wchar_t *wide = utf8_to_wide(titles[i]);
+        column.pszText = wide ? wide : L"";
+        ListView_InsertColumn(list, i, &column);
+        free(wide);
+    }
+    /* Stretch the last column to the header width (Python Treeview columns
+     * restretch to the widget width) so no blank header tail or horizontal
+     * scrollbar appears. */
+    {
+        HWND header = ListView_GetHeader(list);
+        if (header && column_count > 0) {
+            RECT rc;
+            GetClientRect(header, &rc);
+            int sum = 0;
+            for (int i = 0; i + 1 < column_count; i++) sum += widths[i];
+            int last = (rc.right - rc.left) - sum;
+            if (last >= 20) ListView_SetColumnWidth(list, column_count - 1, last);
+        }
+    }
+    return list;
+}
+
+static void listview_stretch_last_column(HWND list) {
+    if (!list) return;
+    HWND header = ListView_GetHeader(list);
+    if (!header) return;
+    int count = Header_GetItemCount(header);
+    if (count < 1) return;
+    RECT rc;
+    GetClientRect(header, &rc);
+    int sum = 0;
+    for (int i = 0; i + 1 < count; i++) sum += ListView_GetColumnWidth(list, i);
+    int last = (rc.right - rc.left) - sum;
+    if (last >= 20) ListView_SetColumnWidth(list, count - 1, last);
+}
+
+/* Selected LVITEM lParam values (ascending). Caller frees. */
+static int *listview_selected_data(HWND list, size_t *count_out) {
+    *count_out = 0;
+    int *result = NULL;
+    size_t count = 0, cap = 0;
+    int index = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+    while (index >= 0) {
+        LVITEMW item;
+        memset(&item, 0, sizeof(item));
+        item.mask = LVIF_PARAM;
+        item.iItem = index;
+        if (ListView_GetItem(list, &item)) {
+            if (count == cap) {
+                size_t nc = cap ? cap * 2 : 8;
+                int *grown = realloc(result, nc * sizeof(int));
+                if (!grown) break;
+                result = grown;
+                cap = nc;
+            }
+            result[count++] = (int)(intptr_t)item.lParam;
+        }
+        index = ListView_GetNextItem(list, index, LVNI_SELECTED);
+    }
+    *count_out = count;
+    return result;
+}
+
+static void listview_set_text(HWND list, int row, int col, const char *utf8) {
+    wchar_t *wide = utf8_to_wide(utf8 ? utf8 : "");
+    ListView_SetItemText(list, row, col, wide ? wide : L"");
+    free(wide);
+}
+
+/* ------------------------------------------------------------------ */
+/* Themed modal dialogs (manual windows over a nested message loop)    */
+/* ------------------------------------------------------------------ */
+
+static LRESULT CALLBACK tabs_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                           UINT_PTR subclass_id, DWORD_PTR ref_data) {
+    (void)subclass_id;
+    (void)ref_data;
+    if (msg == WM_ERASEBKGND) {
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        theme_fill((HDC)wp, &rc, THEME_BASE);
+        return 1;
+    }
+    LRESULT result = DefSubclassProc(hwnd, msg, wp, lp);
+    if (msg == WM_PAINT) {
+        /* Repaint the strip around the owner-drawn items with the base
+         * color (the themed tab body paints it light otherwise). */
+        RECT first_item;
+        RECT last_item;
+        int count = TabCtrl_GetItemCount(hwnd);
+        if (count > 0 && TabCtrl_GetItemRect(hwnd, 0, &first_item) &&
+            TabCtrl_GetItemRect(hwnd, count - 1, &last_item)) {
+            RECT client;
+            GetClientRect(hwnd, &client);
+            HDC dc = GetDC(hwnd);
+            if (dc) {
+                RECT below = {client.left, first_item.bottom, client.right, client.bottom};
+                RECT right = {last_item.right, client.top, client.right, first_item.bottom};
+                RECT above = {client.left, client.top, client.right, first_item.top};
+                theme_fill(dc, &below, THEME_BASE);
+                theme_fill(dc, &right, THEME_BASE);
+                theme_fill(dc, &above, THEME_BASE);
+                ReleaseDC(hwnd, dc);
+            }
+        }
+    }
+    return result;
 }
 
 static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE: {
-            /* Header */
-            HFONT header_font = CreateFontW(-18, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
-                                           DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                           DEFAULT_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-            HWND title = make_label("DS Style Card Companion", 18, 10, 500, 28, hwnd, -1);
-            SendMessageW(title, WM_SETFONT, (WPARAM)header_font, TRUE);
-            HWND subtitle = make_label("DS Style Merkin's Mix", 18, 40, 500, 20, hwnd, -1);
-            SendMessageW(subtitle, WM_SETFONT, (WPARAM)header_font, TRUE);
+            RECT client;
+            GetClientRect(hwnd, &client);
+            int client_w = client.right - client.left;
+            int client_h = client.bottom - client.top;
+            /* Header: logo at left, title/subtitle, dim version block at
+             * the upper right — mirroring the Python layout. */
+            HWND logo = make_control(L"STATIC", L"",
+                                     WS_CHILD | WS_VISIBLE | SS_BITMAP,
+                                     18, 16, 210, 78, hwnd, -1);
+            if (logo && g_app.logo_bitmap) {
+                SendMessageW(logo, STM_SETIMAGE, IMAGE_BITMAP,
+                             (LPARAM)g_app.logo_bitmap);
+            }
+            g_app.hdr_title = make_label("DS Style Card Companion", 244, 24, 560, 32, hwnd, -1);
+            SendMessageW(g_app.hdr_title, WM_SETFONT, (WPARAM)g_theme_font_title, TRUE);
+            g_app.hdr_subtitle = make_label("Find, preview, and build DS Style artwork.",
+                                            244, 62, 560, 20, hwnd, -1);
+            {
+                char version_text[64];
+                snprintf(version_text, sizeof(version_text),
+                         "DS Style Card Companion v%s", APP_VERSION_STR);
+                int ver_x = client_w - 18 - 340;
+                g_app.hdr_version = make_control(L"STATIC", L"",
+                                                 WS_CHILD | WS_VISIBLE | SS_RIGHT,
+                                                 ver_x, 18, 340, 20, hwnd, -1);
+                set_text(g_app.hdr_version, version_text);
+                g_app.hdr_version2 = make_control(L"STATIC", L"",
+                                                  WS_CHILD | WS_VISIBLE | SS_RIGHT,
+                                                  ver_x, 42, 340, 20, hwnd, -1);
+                set_text(g_app.hdr_version2, "for DS Style Merkin's Mix");
+            }
             /* Tabs */
+            g_app.tabs_top = 110;
             g_app.tabs = make_control(L"SysTabControl32", L"",
-                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS,
-                                      0, 70, 1160, 760, hwnd, IDC_TAB);
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS |
+                                      TCS_OWNERDRAWFIXED,
+                                      18, g_app.tabs_top, client_w - 36,
+                                      36, hwnd, IDC_TAB);
+            SetWindowSubclass(g_app.tabs, tabs_subclass_proc, 1, 0);
             const char *tab_names[] = {
                 "GBA Pack", "Search", "Custom Pack", "GBA Exceptions",
                 "ESV <-> SAV", "Image Converter", "Settings",
@@ -3579,14 +5586,19 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             /* Panes inside the tab display area. Tab item rects are in
              * tab-control client coordinates, so offset by the tab
-             * control's top edge (70) before placing the panes. */
+             * control's top edge before placing the panes. */
             RECT tab_rect;
             TabCtrl_GetItemRect(g_app.tabs, 0, &tab_rect);
-            int pane_x = 12;
-            int pane_y = 70 + (tab_rect.bottom - tab_rect.top) + 6;
-            int pane_w = 1136;
-            int pane_h = 800 - pane_y - 4;
+            g_app.tab_header_h = tab_rect.bottom + 4;
+            SetWindowPos(g_app.tabs, NULL, 18, g_app.tabs_top,
+                         client_w - 36, g_app.tab_header_h, SWP_NOZORDER);
+            int pane_x = 30;
+            int pane_y = g_app.tabs_top + g_app.tab_header_h + 2;
+            int pane_w = client_w - 60;
+            int pane_h = (client_h - 44) - pane_y - 6;
             if (pane_h < 200) pane_h = 200;
+            g_app.pane_y = pane_y;
+            g_app.pane_h = pane_h;
             for (int i = 0; i < 7; i++) {
                 g_app.panes[i] = CreateWindowExW(0, L"DssccPane", L"",
                                                  WS_CHILD, pane_x, pane_y, pane_w, pane_h,
@@ -3600,16 +5612,87 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             build_converter_pane(g_app.panes[5]);
             build_settings_pane(g_app.panes[6]);
             /* Footer status + progress. */
-            g_app.status = make_label("Ready.", 18, 800, 900, 22, hwnd, IDC_STATUS);
+            g_app.status = make_label("Ready.", 18, client_h - 36, client_w - 258, 20,
+                                      hwnd, IDC_STATUS);
             g_app.progress = make_control(L"msctls_progress32", L"",
                                           WS_CHILD | WS_VISIBLE | PBS_SMOOTH,
-                                          930, 800, 220, 18, hwnd, IDC_PROGRESS);
+                                          client_w - 238, client_h - 40, 220, 18,
+                                          hwnd, IDC_PROGRESS);
             SendMessageW(g_app.progress, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
-            select_tab(1);
+            SendMessageW(g_app.progress, PBM_SETBKCOLOR, 0, (LPARAM)THEME_FIELD);
+            SendMessageW(g_app.progress, PBM_SETBARCOLOR, 0, (LPARAM)THEME_ACCENT);
+            select_tab(0);
+            {
+                const DssccJson *layout_node = g_app.settings_root
+                    ? dsscc_json_get(g_app.settings_root, "custom_output_layout") : NULL;
+                HWND layout_combo = GetDlgItem(g_app.panes[2], IDC_C_LAYOUT);
+                if (layout_combo && layout_node && layout_node->type == DSSCC_JSON_STRING &&
+                    layout_node->string) {
+                    wchar_t *wide = utf8_to_wide(layout_node->string);
+                    if (wide) {
+                        LRESULT found = SendMessageW(layout_combo, CB_FINDSTRINGEXACT,
+                                                     (WPARAM)-1, (LPARAM)wide);
+                        if (found != CB_ERR) {
+                            SendMessageW(layout_combo, CB_SETCURSEL, (WPARAM)found, 0);
+                        }
+                        free(wide);
+                    }
+                }
+            }
             fill_settings_controls();
             refresh_custom_system_filter();
             refresh_custom_list();
             refresh_exceptions_list();
+            sync_region_ui();
+            scroll_apply();
+            gba_scroll_apply();
+            return 0;
+        }
+        case WM_GETMINMAXINFO: {
+            LPMINMAXINFO mmi = (LPMINMAXINFO)lp;
+            mmi->ptMinTrackSize.x = 1040;
+            mmi->ptMinTrackSize.y = 620;
+            return 0;
+        }
+        case WM_SIZE: {
+            int w = LOWORD(lp);
+            int h = HIWORD(lp);
+            if (w > 300 && h > 300 && g_app.tabs) {
+                int footer_top = h - 44;
+                int new_pane_h = footer_top - g_app.pane_y - 6;
+                if (new_pane_h < 100) new_pane_h = 100;
+                SetWindowPos(g_app.tabs, NULL, 18, g_app.tabs_top, w - 36,
+                             g_app.tab_header_h, SWP_NOZORDER);
+                for (int i = 0; i < 7; i++) {
+                    if (g_app.panes[i]) {
+                        SetWindowPos(g_app.panes[i], NULL, 30, g_app.pane_y,
+                                     w - 60, new_pane_h, SWP_NOZORDER);
+                    }
+                }
+                if (g_app.status) {
+                    SetWindowPos(g_app.status, NULL, 18, h - 36, w - 258, 20,
+                                 SWP_NOZORDER);
+                }
+                if (g_app.progress) {
+                    SetWindowPos(g_app.progress, NULL, w - 238, h - 40, 220, 18,
+                                 SWP_NOZORDER);
+                }
+                if (g_app.scroll_bar) {
+                    SetWindowPos(g_app.scroll_bar, NULL, 262, 2, 14, new_pane_h - 4,
+                                 SWP_NOZORDER);
+                    g_app.pane_h = new_pane_h;
+                    scroll_apply();
+                }
+                if (g_app.gba_scroll_bar) {
+                    SetWindowPos(g_app.gba_scroll_bar, NULL, 262, 2, 14, new_pane_h - 4,
+                                 SWP_NOZORDER);
+                    g_app.pane_h = new_pane_h;
+                    gba_scroll_apply();
+                }
+                listview_stretch_last_column(GetDlgItem(g_app.panes[2], IDC_C_LIST));
+                listview_stretch_last_column(GetDlgItem(g_app.panes[3], IDC_X_LIST));
+                listview_stretch_last_column(GetDlgItem(g_app.panes[4], IDC_E_LIST));
+            }
             return 0;
         }
         case WM_NOTIFY: {
@@ -3617,17 +5700,185 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (notify->idFrom == IDC_TAB && notify->code == TCN_SELCHANGE) {
                 select_tab(TabCtrl_GetCurSel(g_app.tabs));
             }
+            if (notify->idFrom == IDC_C_LIST && notify->code == LVN_ITEMCHANGED) {
+                on_custom_selection_changed();
+                return 0;
+            }
+            if (notify->idFrom == IDC_E_LIST && notify->code == LVN_ITEMCHANGED) {
+                esv_update_buttons();
+                return 0;
+            }
+            if (notify->code == NM_CUSTOMDRAW) {
+                HWND header = NULL;
+                static const int list_ids[3] = {IDC_C_LIST, IDC_X_LIST, IDC_E_LIST};
+                for (int i = 0; i < 3 && !header; i++) {
+                    HWND lw = GetDlgItem(g_app.main, list_ids[i]);
+                    if (!lw) {
+                        for (int p = 0; p < 7 && !lw; p++) {
+                            lw = GetDlgItem(g_app.panes[p], list_ids[i]);
+                        }
+                    }
+                    if (lw && ListView_GetHeader(lw) == notify->hwndFrom) header = notify->hwndFrom;
+                }
+                if (header) {
+                    LPNMCUSTOMDRAW custom = (LPNMCUSTOMDRAW)lp;
+                    if (custom->dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+                    if ((custom->dwDrawStage & CDDS_ITEMPREPAINT) != 0) {
+                        HDC dc = custom->hdc;
+                        HFONT old_font = (HFONT)SelectObject(dc, g_theme_font_bold);
+                        theme_fill(dc, &custom->rc, THEME_CONTROL);
+                        wchar_t text[128];
+                        HDITEMW item;
+                        memset(&item, 0, sizeof(item));
+                        item.mask = HDI_TEXT;
+                        item.pszText = text;
+                        item.cchTextMax = 128;
+                        Header_GetItem(header, (int)custom->dwItemSpec, &item);
+                        SetBkMode(dc, TRANSPARENT);
+                        SetTextColor(dc, THEME_TEXTMAIN);
+                        RECT rc = custom->rc;
+                        DrawTextW(dc, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                        SelectObject(dc, old_font);
+                        return CDRF_SKIPDEFAULT;
+                    }
+                    return 0;
+                }
+            }
+            if (notify->code == NM_CUSTOMDRAW) {
+                int track_id = (int)notify->idFrom;
+                if (track_id == IDC_S_ZOOM || track_id == IDC_S_MOVEX ||
+                    track_id == IDC_S_MOVEY || track_id == IDC_I_ZOOM ||
+                    track_id == IDC_I_MOVEX || track_id == IDC_I_MOVEY ||
+                    track_id == IDC_B_ZOOM || track_id == IDC_B_MOVEX ||
+                    track_id == IDC_B_MOVEY || track_id == IDC_C_ZOOM ||
+                    track_id == IDC_C_MOVEX || track_id == IDC_C_MOVEY) {
+                    LPNMCUSTOMDRAW custom = (LPNMCUSTOMDRAW)lp;
+                    if (custom->dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+                    if ((custom->dwDrawStage & CDDS_ITEMPREPAINT) != 0) {
+                        RECT client;
+                        GetClientRect(custom->hdr.hwndFrom, &client);
+                        theme_fill(custom->hdc, &client, THEME_SURFACE);
+                        RECT thumb;
+                        if (SendMessageW(custom->hdr.hwndFrom, TBM_GETTHUMBRECT, 0,
+                                         (LPARAM)&thumb) != 0) {
+                            RECT channel = {client.left + (thumb.right - thumb.left) / 2,
+                                            (thumb.top + thumb.bottom) / 2 - 1,
+                                            client.right - (thumb.right - thumb.left) / 2,
+                                            (thumb.top + thumb.bottom) / 2 + 2};
+                            theme_fill(custom->hdc, &channel, THEME_FIELD);
+                            theme_fill(custom->hdc, &thumb, THEME_CONTROL);
+                            HBRUSH edge = CreateSolidBrush(RGB(143, 161, 181));
+                            FrameRect(custom->hdc, &thumb, edge);
+                            DeleteObject(edge);
+                        }
+                        return CDRF_SKIPDEFAULT;
+                    }
+                }
+            }
             return 0;
+        }
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORLISTBOX: {
+            HDC dc = (HDC)wp;
+            SetTextColor(dc, THEME_TEXTFIELD);
+            SetBkColor(dc, THEME_FIELD);
+            return (LRESULT)g_app.brush_field;
+        }
+        case WM_CTLCOLORSTATIC: {
+            return (LRESULT)theme_ctlcolor_static(hwnd, (HDC)wp, (HWND)lp);
         }
         case WM_DRAWITEM: {
             LPDRAWITEMSTRUCT draw = (LPDRAWITEMSTRUCT)lp;
+            if (draw->CtlType == ODT_TAB) {
+                draw_theme_tab(draw);
+                return TRUE;
+            }
+            if (draw->CtlType == ODT_BUTTON) {
+                draw_theme_button(draw);
+                return TRUE;
+            }
+            if (draw->CtlType == ODT_LISTBOX && draw->CtlID == IDC_S_RESULTS) {
+                draw_gallery_item(draw);
+                return TRUE;
+            }
             if (draw->CtlID == IDC_S_PREVIEW) {
                 draw_preview(hwnd, draw, g_search_bitmap);
                 return TRUE;
             }
             if (draw->CtlID == IDC_I_PREVIEW) {
-                draw_preview(hwnd, draw, g_converter_bitmap);
+                draw_preview_ex(hwnd, draw, g_converter_bitmap,
+                                g_app.converter_has_source ? NULL
+                                                           : L"Import an image to begin.");
                 return TRUE;
+            }
+            if (draw->CtlID == IDC_B_PREVIEW) {
+                draw_preview_ex(hwnd, draw, g_build_bitmap,
+                                g_app.build_has_source
+                                    ? NULL
+                                    : L"Preview loads when you\nchange a pack option or\nclick Refresh Preview.");
+                return TRUE;
+            }
+            if (draw->CtlID == IDC_C_PREVIEW) {
+                draw_preview(hwnd, draw, g_custom_bitmap);
+                return TRUE;
+            }
+            break;
+        }
+        case WM_VSCROLL: {
+            if ((HWND)lp == g_app.scroll_bar) {
+                int code = LOWORD(wp);
+                int pos = HIWORD(wp);
+                int max_off = g_app.scroll_max - g_app.pane_h;
+                if (max_off < 0) max_off = 0;
+                switch (code) {
+                    case SB_LINEUP: g_app.scroll_offset -= 24; break;
+                    case SB_LINEDOWN: g_app.scroll_offset += 24; break;
+                    case SB_PAGEUP: g_app.scroll_offset -= g_app.pane_h / 2; break;
+                    case SB_PAGEDOWN: g_app.scroll_offset += g_app.pane_h / 2; break;
+                    case SB_THUMBTRACK: g_app.scroll_offset = pos; break;
+                    default: break;
+                }
+                if (g_app.scroll_offset < 0) g_app.scroll_offset = 0;
+                if (g_app.scroll_offset > max_off) g_app.scroll_offset = max_off;
+                scroll_apply();
+            } else if ((HWND)lp == g_app.gba_scroll_bar) {
+                int code = LOWORD(wp);
+                int pos = HIWORD(wp);
+                int max_off = g_app.gba_scroll_max - g_app.pane_h;
+                if (max_off < 0) max_off = 0;
+                switch (code) {
+                    case SB_LINEUP: g_app.gba_scroll_offset -= 24; break;
+                    case SB_LINEDOWN: g_app.gba_scroll_offset += 24; break;
+                    case SB_PAGEUP: g_app.gba_scroll_offset -= g_app.pane_h / 2; break;
+                    case SB_PAGEDOWN: g_app.gba_scroll_offset += g_app.pane_h / 2; break;
+                    case SB_THUMBTRACK: g_app.gba_scroll_offset = pos; break;
+                    default: break;
+                }
+                if (g_app.gba_scroll_offset < 0) g_app.gba_scroll_offset = 0;
+                if (g_app.gba_scroll_offset > max_off) g_app.gba_scroll_offset = max_off;
+                gba_scroll_apply();
+            }
+            return 0;
+        }
+        case WM_MOUSEWHEEL: {
+            POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            ScreenToClient(hwnd, &pt);
+            if (g_app.cur_tab == 1 && g_app.scroll_bar &&
+                IsWindowVisible(g_app.scroll_bar)) {
+                if (pt.x >= 0 && pt.x < 330) {
+                    int delta = GET_WHEEL_DELTA_WPARAM(wp);
+                    g_app.scroll_offset -= (delta / 120) * 48;
+                    scroll_apply();
+                    return 0;
+                }
+            } else if (g_app.cur_tab == 0 && g_app.gba_scroll_bar &&
+                       IsWindowVisible(g_app.gba_scroll_bar)) {
+                if (pt.x >= 0 && pt.x < 330) {
+                    int delta = GET_WHEEL_DELTA_WPARAM(wp);
+                    g_app.gba_scroll_offset -= (delta / 120) * 48;
+                    gba_scroll_apply();
+                    return 0;
+                }
             }
             break;
         }
@@ -3638,6 +5889,10 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 refresh_search_preview();
             } else if (id == IDC_I_ZOOM || id == IDC_I_MOVEX || id == IDC_I_MOVEY) {
                 refresh_converter_preview();
+            } else if (id == IDC_B_ZOOM || id == IDC_B_MOVEX || id == IDC_B_MOVEY) {
+                refresh_build_preview();
+            } else if (id == IDC_C_ZOOM || id == IDC_C_MOVEX || id == IDC_C_MOVEY) {
+                refresh_custom_preview();
             }
             return 0;
         }
@@ -3646,6 +5901,90 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             int code = HIWORD(wp);
             HWND pane = g_app.panes[1];
             switch (id) {
+                case IDC_S_REGION_UP:
+                case IDC_S_REGION_DOWN:
+                case IDC_S_REGION_TOGGLE:
+                case IDC_B_REGION_UP:
+                case IDC_B_REGION_DOWN:
+                case IDC_B_REGION_TOGGLE: {
+                    int is_build = id == IDC_B_REGION_UP || id == IDC_B_REGION_DOWN ||
+                                   id == IDC_B_REGION_TOGGLE;
+                    HWND list = GetDlgItem(g_app.panes[is_build ? 0 : 1],
+                                           is_build ? IDC_B_REGION_LIST : IDC_S_REGION_LIST);
+                    if (list) {
+                        LRESULT sel = SendMessageW(list, LB_GETCURSEL, 0, 0);
+                        if (sel != LB_ERR) {
+                            int pos = (int)sel;
+                            int idx = g_app.region_order[pos];
+                            if (id == IDC_S_REGION_TOGGLE || id == IDC_B_REGION_TOGGLE) {
+                                g_app.region_enabled[idx] = !g_app.region_enabled[idx];
+                            } else if ((id == IDC_S_REGION_UP || id == IDC_B_REGION_UP) && pos > 0) {
+                                g_app.region_order[pos] = g_app.region_order[pos - 1];
+                                g_app.region_order[pos - 1] = idx;
+                                pos--;
+                            } else if ((id == IDC_S_REGION_DOWN || id == IDC_B_REGION_DOWN) && pos < 3) {
+                                g_app.region_order[pos] = g_app.region_order[pos + 1];
+                                g_app.region_order[pos + 1] = idx;
+                                pos++;
+                            }
+                            sync_region_ui();
+                            SendMessageW(list, LB_SETCURSEL, (WPARAM)pos, 0);
+                        }
+                    }
+                    return 0;
+                }
+                case IDC_S_UNMATCHED: {
+                    if (code == CBN_SELCHANGE) {
+                        LRESULT sel = SendMessageW((HWND)lp, CB_GETCURSEL, 0, 0);
+                        if (sel != CB_ERR && (size_t)sel < g_app.sd_games_len) {
+                            struct SdGame *game = &g_app.sd_games[sel];
+                            sd_games_clear_ctx();
+                            g_app.sd_active_index = (int)sel;
+                            g_app.sd_ctx_title = xstrdup(game->title ? game->title : "");
+                            g_app.sd_ctx_system = xstrdup(game->system ? game->system : "");
+                            g_app.sd_ctx_path = xstrdup(game->path ? game->path : "");
+                            g_app.sd_ctx_relative = xstrdup(game->relative ? game->relative : "");
+                            char *stem = path_stem_dup(game->path && game->path[0]
+                                                           ? game->path : game->title);
+                            HWND query = GetDlgItem(g_app.panes[1], IDC_S_QUERY);
+                            if (query && stem) set_text(query, stem);
+                            free(stem);
+                            HWND system_combo = GetDlgItem(g_app.panes[1], IDC_S_SYSTEM);
+                            if (system_combo && game->system) {
+                                wchar_t *wide = utf8_to_wide(game->system);
+                                if (wide) {
+                                    LRESULT found = SendMessageW(system_combo, CB_FINDSTRINGEXACT,
+                                                                 (WPARAM)-1, (LPARAM)wide);
+                                    if (found != CB_ERR) {
+                                        SendMessageW(system_combo, CB_SETCURSEL,
+                                                     (WPARAM)found, 0);
+                                    }
+                                    free(wide);
+                                }
+                            }
+                            set_text(g_app.status,
+                                     "Search for artwork for this SD card game, then add the result to Custom Art.");
+                        }
+                    }
+                    return 0;
+                }
+                case IDC_S_IMPORT_REPORT: {
+                    char path[1024];
+                    if (pick_file(hwnd, 0, L"SD scan reports", L"*.txt", path, sizeof(path))) {
+                        import_sd_scan_report(path);
+                        scroll_apply();
+                    }
+                    return 0;
+                }
+                case IDC_S_CLEAR_UNMATCHED:
+                    sd_games_free_all();
+                    sd_games_clear_ctx();
+                    sd_games_populate_combo();
+                    set_text(g_app.status, "Cleared unmatched SD card games.");
+                    return 0;
+                case IDC_S_QUERY:
+                    if (code == EN_CHANGE) sd_games_clear_ctx();
+                    return 0;
                 case IDC_S_SEARCH:
                     start_search();
                     return 0;
@@ -3737,6 +6076,56 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     }
                     return 0;
                 }
+                case IDC_B_LOCALPACK_BTN: {
+                    char path[1024];
+                    if (pick_folder(hwnd, path, sizeof(path))) {
+                        set_owned(&g_app.local_pack_path, path);
+                        if (g_app.local_pack) {
+                            dsscc_local_pack_free(g_app.local_pack);
+                            g_app.local_pack = NULL;
+                        }
+                        free(g_app.local_pack_loaded_root);
+                        g_app.local_pack_loaded_root = NULL;
+                        HWND label = GetDlgItem(g_app.panes[0], IDC_B_LOCALPACK_LABEL);
+                        if (label) set_text(label, path);
+                        HWND edit = GetDlgItem(g_app.panes[6], IDC_SET_LOCALPACK);
+                        if (edit) set_text(edit, path);
+                        HWND search_label = GetDlgItem(g_app.panes[1], IDC_S_LOCALPACK_LABEL);
+                        if (search_label) set_text(search_label, path);
+                        save_settings();
+                    }
+                    return 0;
+                }
+                case IDC_B_REFRESH_PREVIEW:
+                    start_build_preview();
+                    return 0;
+                case IDC_B_PROVIDER:
+                case IDC_B_SOURCE:
+                    if (code == CBN_SELCHANGE) start_build_preview();
+                    return 0;
+                case IDC_B_SIZE:
+                    if (code == CBN_SELCHANGE) {
+                        if (g_app.build_has_source) refresh_build_preview();
+                        else start_build_preview();
+                    }
+                    return 0;
+                case IDC_B_REGION_USA:
+                case IDC_B_REGION_EU:
+                case IDC_B_REGION_JP:
+                case IDC_B_REGION_OTHER: {
+                    if (code == BN_CLICKED) {
+                        static const int check_ids[4] = {IDC_B_REGION_USA, IDC_B_REGION_EU,
+                                                         IDC_B_REGION_JP, IDC_B_REGION_OTHER};
+                        for (int i = 0; i < 4; i++) {
+                            HWND check = GetDlgItem(g_app.panes[0], check_ids[i]);
+                            g_app.region_enabled[i] =
+                                check && SendMessageW(check, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                        }
+                        sync_region_ui();
+                        start_build_preview();
+                    }
+                    return 0;
+                }
                 case IDC_B_BUILD:
                     start_gba_build();
                     return 0;
@@ -3745,44 +6134,436 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     set_text(g_app.status, "Cancelling after the current thumbnail...");
                     return 0;
                 case IDC_C_ADD_NAME: {
-                    char *name = get_text(GetDlgItem(g_app.panes[2], IDC_C_NAME));
-                    char *size_text = combo_text(GetDlgItem(g_app.panes[2], IDC_C_SIZE));
-                    if (name && name[0]) {
-                        char *validated = dsscc_validate_custom_art_name(name);
-                        if (validated) {
-                            insert_custom_entry("", validated, validated, "",
-                                                size_text && size_text[0] ? size_text : "80x80",
-                                                "", "", "null");
+                    char *name = NULL;
+                    if (show_add_name_dialog(hwnd, &name) && name) {
+                        char *size_text = combo_text(GetDlgItem(g_app.panes[2], IDC_C_SIZE));
+                        insert_custom_entry("", name, name, "",
+                                            size_text && size_text[0] ? size_text : "80x80",
+                                            "", "", "null");
+                        free(size_text);
+                        char status[700];
+                        snprintf(status, sizeof(status), "Added %s.", name);
+                        free(name);
+                        refresh_custom_system_filter();
+                        refresh_custom_list();
+                        save_settings();
+                        set_text(g_app.status, status);
+                        HWND list = GetDlgItem(g_app.panes[2], IDC_C_LIST);
+                        if (list && g_app.customs_len > 0) {
+                            for (int row = 0; row < ListView_GetItemCount(list); row++) {
+                                LVITEMW existing;
+                                memset(&existing, 0, sizeof(existing));
+                                existing.mask = LVIF_PARAM;
+                                existing.iItem = row;
+                                if (ListView_GetItem(list, &existing) &&
+                                    (size_t)existing.lParam == g_app.customs_len - 1) {
+                                    ListView_SetItemState(list, row, LVIS_SELECTED | LVIS_FOCUSED,
+                                                          LVIS_SELECTED | LVIS_FOCUSED);
+                                    ListView_EnsureVisible(list, row, FALSE);
+                                }
+                            }
+                        }
+                    }
+                    return 0;
+                }
+                case IDC_C_ADD_ROMS: {
+                    char **paths = NULL;
+                    size_t path_count = 0;
+                    if (pick_files_multi(hwnd, L"All files", L"*.*", &paths, &path_count)) {
+                        char *size_text = combo_text(GetDlgItem(g_app.panes[2], IDC_C_SIZE));
+                        const char *selected_size = size_text && size_text[0] ? size_text : "80x80";
+                        int added = 0;
+                        for (size_t pi = 0; pi < path_count; pi++) {
+                            const char *path = paths[pi];
+                            int duplicate = 0;
+                            for (size_t i = 0; i < g_app.customs_len; i++) {
+                                if (g_app.customs[i].rom_path &&
+                                    strcmp(g_app.customs[i].rom_path, path) == 0 &&
+                                    strcmp(g_app.customs[i].size ? g_app.customs[i].size : "",
+                                           selected_size) == 0) {
+                                    duplicate = 1;
+                                }
+                            }
+                            if (duplicate) continue;
+                            char *stem = path_stem_dup(path);
+                            char *validated = stem ? dsscc_validate_custom_art_name(stem) : NULL;
+                            if (!validated) {
+                                const char *base = path;
+                                const char *slash = strrchr(base, '\\');
+                                const char *fwd = strrchr(base, '/');
+                                if (fwd && (!slash || fwd > slash)) slash = fwd;
+                                if (slash) base = slash + 1;
+                                char warning[900];
+                                snprintf(warning, sizeof(warning),
+                                         "%s: Invalid custom artwork name.", base);
+                                wchar_t *wide = utf8_to_wide(warning);
+                                MessageBoxW(hwnd, wide ? wide : L"", L"DS Style Card Companion",
+                                            MB_OK | MB_ICONWARNING);
+                                free(wide);
+                                free(stem);
+                                continue;
+                            }
+                            const char *dot = strrchr(path, '.');
+                            const char *system = dot ? dsscc_system_for_extension(dot) : NULL;
+                            char *relative = xstrdup("");
+                            if (system) {
+                                const char *p = path;
+                                while (*p) {
+                                    const char *slash = strchr(p, '\\');
+                                    const char *fwd = strchr(p, '/');
+                                    const char *next = slash && fwd ? (slash < fwd ? slash : fwd)
+                                                                    : (slash ? slash : fwd);
+                                    size_t part_len = next ? (size_t)(next - p) : strlen(p);
+                                    int matches = 0;
+                                    {
+                                        const char *sys_cursor = system;
+                                        while (*sys_cursor && !matches) {
+                                            const char *sep = strchr(sys_cursor, '/');
+                                            size_t want = sep ? (size_t)(sep - sys_cursor) : strlen(sys_cursor);
+                                            const char *want_start = sys_cursor;
+                                            while (want > 0 && *want_start == ' ') { want_start++; want--; }
+                                            while (want > 0 && want_start[want - 1] == ' ') want--;
+                                            if (want == part_len &&
+                                                _strnicmp(p, want_start, part_len) == 0) {
+                                                matches = 1;
+                                            }
+                                            if (!sep) break;
+                                            sys_cursor = sep + 1;
+                                        }
+                                    }
+                                    if (matches) {
+                                        free(relative);
+                                        relative = xstrdup(p);
+                                        for (char *q = relative; *q; q++) if (*q == '\\') *q = '/';
+                                        break;
+                                    }
+                                    if (!next) break;
+                                    p = next + 1;
+                                }
+                            }
+                            int rel_duplicate = 0;
+                            if (relative[0]) {
+                                for (size_t i = 0; i < g_app.customs_len; i++) {
+                                    if (g_app.customs[i].relative &&
+                                        _stricmp(g_app.customs[i].relative, relative) == 0 &&
+                                        strcmp(g_app.customs[i].size ? g_app.customs[i].size : "",
+                                               selected_size) == 0) {
+                                        rel_duplicate = 1;
+                                    }
+                                }
+                            } else {
+                                for (size_t i = 0; i < g_app.customs_len; i++) {
+                                    CustomEntry *e = &g_app.customs[i];
+                                    if ((!e->relative || !e->relative[0]) &&
+                                        _stricmp(e->new_code ? e->new_code : "", validated) == 0 &&
+                                        strcmp(e->size ? e->size : "", selected_size) == 0) {
+                                        rel_duplicate = 1;
+                                    }
+                                }
+                            }
+                            if (rel_duplicate) {
+                                free(stem);
+                                free(validated);
+                                free(relative);
+                                continue;
+                            }
+                            char *title = NULL;
+                            char *code = NULL;
+                            {
+                                FILE *rom = fopen(path, "rb");
+                                if (rom) {
+                                    if (fseek(rom, 0xA0, SEEK_SET) == 0) {
+                                        uint8_t header[16];
+                                        if (fread(header, 1, sizeof(header), rom) == sizeof(header)) {
+                                            char raw_title[16];
+                                            memcpy(raw_title, header, 12);
+                                            raw_title[12] = '\0';
+                                            char raw_code[8];
+                                            memcpy(raw_code, header + 12, 4);
+                                            raw_code[4] = '\0';
+                                            /* Strip spaces/NULs (ASCII decode with replacement). */
+                                            char clean[40];
+                                            size_t wpos = 0;
+                                            for (int i = 0; i < 12; i++) {
+                                                unsigned char c = (unsigned char)raw_title[i];
+                                                if (c == 0) break;
+                                                if (c >= 0x80) {
+                                                    memcpy(clean + wpos, "\xEF\xBF\xBD", 3);
+                                                    wpos += 3;
+                                                } else {
+                                                    clean[wpos++] = (char)c;
+                                                }
+                                            }
+                                            clean[wpos] = '\0';
+                                            while (wpos > 0 && (clean[wpos - 1] == ' ')) clean[--wpos] = '\0';
+                                            char *lead = clean;
+                                            while (*lead == ' ') lead++;
+                                            if (lead != clean) memmove(clean, lead, strlen(lead) + 1);
+                                            char code_buf[8];
+                                            size_t cpos = 0;
+                                            for (int i = 0; i < 4; i++) {
+                                                unsigned char c = (unsigned char)raw_code[i];
+                                                if (c == 0) break;
+                                                code_buf[cpos++] = c >= 0x80 ? '?' : (char)c;
+                                            }
+                                            code_buf[cpos] = '\0';
+                                            if (clean[0]) title = xstrdup(clean);
+                                            if (code_buf[0]) code = xstrdup(code_buf);
+                                        }
+                                    }
+                                    fclose(rom);
+                                }
+                            }
+                            insert_custom_entry(path, title ? title : stem,
+                                                code ? code : "----", validated,
+                                                selected_size,
+                                                system ? system : "", relative, "null");
+                            free(title);
+                            free(code);
+                            free(stem);
                             free(validated);
+                            free(relative);
+                            added++;
+                        }
+                        free(size_text);
+                        for (size_t pi = 0; pi < path_count; pi++) free(paths[pi]);
+                        free(paths);
+                        if (added > 0) {
                             refresh_custom_system_filter();
                             refresh_custom_list();
                             save_settings();
-                        } else {
-                            MessageBoxW(hwnd, L"Invalid custom artwork name.",
-                                        L"DS Style Card Companion", MB_OK | MB_ICONWARNING);
+                            char status[128];
+                            snprintf(status, sizeof(status), "Added %d custom art names.", added);
+                            set_text(g_app.status, status);
                         }
                     }
-                    free(name);
-                    free(size_text);
+                    return 0;
+                }
+                case IDC_C_SET_IMAGE: {
+                    HWND list = GetDlgItem(g_app.panes[2], IDC_C_LIST);
+                    size_t sel_count = 0;
+                    int *selected = list ? listview_selected_data(list, &sel_count) : NULL;
+                    if (sel_count == 0) {
+                        free(selected);
+                        MessageBoxW(hwnd, L"Select one or more entries first.",
+                                    L"DS Style Card Companion", MB_OK);
+                        return 0;
+                    }
+                    char path[1024];
+                    if (pick_file(hwnd, 0, L"Images", L"*.png;*.jpg;*.jpeg;*.bmp;*.webp",
+                                  path, sizeof(path))) {
+                        for (size_t s = 0; s < sel_count; s++) {
+                            int idx = selected[s];
+                            if (idx >= 0 && (size_t)idx < g_app.customs_len) {
+                                free(g_app.customs[idx].image_path);
+                                g_app.customs[idx].image_path = xstrdup(path);
+                                free(g_app.customs[idx].crop_json);
+                                g_app.customs[idx].crop_json = xstrdup("null");
+                            }
+                        }
+                        HWND pane2 = g_app.panes[2];
+                        HWND zoom_h = GetDlgItem(pane2, IDC_C_ZOOM);
+                        HWND move_x_h = GetDlgItem(pane2, IDC_C_MOVEX);
+                        HWND move_y_h = GetDlgItem(pane2, IDC_C_MOVEY);
+                        if (zoom_h) SendMessageW(zoom_h, TBM_SETPOS, TRUE, 100);
+                        if (move_x_h) SendMessageW(move_x_h, TBM_SETPOS, TRUE, 100);
+                        if (move_y_h) SendMessageW(move_y_h, TBM_SETPOS, TRUE, 100);
+                        refresh_custom_list();
+                        save_settings();
+                        on_custom_selection_changed();
+                    }
+                    free(selected);
                     return 0;
                 }
                 case IDC_C_REMOVE: {
                     HWND list = GetDlgItem(g_app.panes[2], IDC_C_LIST);
-                    LRESULT sel = SendMessageW(list, LB_GETCURSEL, 0, 0);
-                    if (sel != LB_ERR) {
-                        LRESULT data = SendMessageW(list, LB_GETITEMDATA, (WPARAM)sel, 0);
-                        if (data >= 0 && (size_t)data < g_app.customs_len) {
-                            CustomEntry *e = &g_app.customs[data];
-                            free(e->rom_path); free(e->title); free(e->old_code);
-                            free(e->new_code); free(e->image_path); free(e->size);
-                            free(e->system); free(e->relative); free(e->crop_json);
-                            memmove(&g_app.customs[data], &g_app.customs[data + 1],
-                                    (g_app.customs_len - (size_t)data - 1) * sizeof(CustomEntry));
-                            g_app.customs_len--;
-                            refresh_custom_system_filter();
-                            refresh_custom_list();
-                            save_settings();
+                    size_t sel_count = 0;
+                    int *selected = list ? listview_selected_data(list, &sel_count) : NULL;
+                    if (sel_count > 0) {
+                        int min_removed = selected[0];
+                        for (size_t s = 0; s < sel_count; s++) {
+                            if (selected[s] < min_removed) min_removed = selected[s];
                         }
+                        /* Remove in descending order to keep indices valid. */
+                        for (size_t s = sel_count; s-- > 0;) {
+                            int idx = selected[s];
+                            if (idx < 0 || (size_t)idx >= g_app.customs_len) continue;
+                            free_custom_entry_fields(&g_app.customs[idx]);
+                            memmove(&g_app.customs[idx], &g_app.customs[idx + 1],
+                                    (g_app.customs_len - (size_t)idx - 1) * sizeof(CustomEntry));
+                            g_app.customs_len--;
+                        }
+                        refresh_custom_system_filter();
+                        refresh_custom_list();
+                        if (g_app.customs_len > 0 && min_removed >= 0) {
+                            int wanted = min_removed < (int)g_app.customs_len
+                                             ? min_removed : (int)g_app.customs_len - 1;
+                            for (int row = 0; row < ListView_GetItemCount(list); row++) {
+                                LVITEMW existing;
+                                memset(&existing, 0, sizeof(existing));
+                                existing.mask = LVIF_PARAM;
+                                existing.iItem = row;
+                                if (ListView_GetItem(list, &existing) &&
+                                    (int)existing.lParam == wanted) {
+                                    ListView_SetItemState(list, row, LVIS_SELECTED | LVIS_FOCUSED,
+                                                          LVIS_SELECTED | LVIS_FOCUSED);
+                                }
+                            }
+                        }
+                        save_settings();
+                        on_custom_selection_changed();
+                    }
+                    free(selected);
+                    return 0;
+                }
+                case IDC_C_CLEAR_ALL: {
+                    for (size_t i = 0; i < g_app.customs_len; i++) {
+                        free_custom_entry_fields(&g_app.customs[i]);
+                    }
+                    g_app.customs_len = 0;
+                    refresh_custom_system_filter();
+                    refresh_custom_list();
+                    save_settings();
+                    on_custom_selection_changed();
+                    return 0;
+                }
+                case IDC_C_APPLY_NAME: {
+                    HWND list = GetDlgItem(g_app.panes[2], IDC_C_LIST);
+                    size_t sel_count = 0;
+                    int *selected = list ? listview_selected_data(list, &sel_count) : NULL;
+                    if (sel_count != 1) {
+                        free(selected);
+                        MessageBoxW(hwnd, L"Select one entry to edit its name.",
+                                    L"DS Style Card Companion", MB_OK);
+                        return 0;
+                    }
+                    int idx = selected[0];
+                    free(selected);
+                    if (idx < 0 || (size_t)idx >= g_app.customs_len) return 0;
+                    CustomEntry *entry = &g_app.customs[idx];
+                    char *name = get_text(GetDlgItem(g_app.panes[2], IDC_C_NAME));
+                    char *validated = name ? dsscc_validate_custom_art_name(name) : NULL;
+                    free(name);
+                    if (!validated) {
+                        MessageBoxW(hwnd, L"Invalid custom artwork name.",
+                                    L"DS Style Card Companion", MB_OK | MB_ICONWARNING);
+                        return 0;
+                    }
+                    char *layout = combo_text(GetDlgItem(g_app.panes[2], IDC_C_LAYOUT));
+                    if (layout && strcmp(layout, "Mirrored") == 0 &&
+                        entry->relative && entry->relative[0]) {
+                        free(layout);
+                        free(validated);
+                        MessageBoxW(hwnd,
+                                    L"Mirrored artwork always uses the ROM's actual filename and relative folder. "
+                                    L"Rename the ROM and scan again to change its path. The custom name applies to Custom artwork.",
+                                    L"DS Style Card Companion", MB_OK);
+                        return 0;
+                    }
+                    free(layout);
+                    int duplicate = 0;
+                    char *layout2 = combo_text(GetDlgItem(g_app.panes[2], IDC_C_LAYOUT));
+                    for (size_t i = 0; i < g_app.customs_len; i++) {
+                        if ((int)i == idx) continue;
+                        CustomEntry *other = &g_app.customs[i];
+                        int counts = !(layout2 && strcmp(layout2, "Custom") != 0 &&
+                                       other->relative && other->relative[0]);
+                        if (counts && _stricmp(other->new_code ? other->new_code : "", validated) == 0 &&
+                            strcmp(other->size ? other->size : "", entry->size ? entry->size : "") == 0) {
+                            duplicate = 1;
+                        }
+                    }
+                    free(layout2);
+                    if (duplicate) {
+                        free(validated);
+                        MessageBoxW(hwnd, L"That name and size is already used by another custom entry.",
+                                    L"DS Style Card Companion", MB_OK | MB_ICONWARNING);
+                        return 0;
+                    }
+                    free(entry->new_code);
+                    entry->new_code = validated;
+                    refresh_custom_list();
+                    save_settings();
+                    return 0;
+                }
+                case IDC_C_SIZE: {
+                    if (code == CBN_SELCHANGE) {
+                        HWND list = GetDlgItem(g_app.panes[2], IDC_C_LIST);
+                        size_t sel_count = 0;
+                        int *selected = list ? listview_selected_data(list, &sel_count) : NULL;
+                        char *new_size = combo_text((HWND)lp);
+                        int duplicate = 0;
+                        for (size_t i = 0; i < g_app.customs_len && !duplicate; i++) {
+                            int is_selected = 0;
+                            for (size_t s = 0; s < sel_count; s++) if (selected[s] == (int)i) is_selected = 1;
+                            const char *size_i = is_selected ? new_size : g_app.customs[i].size;
+                            for (size_t j = i + 1; j < g_app.customs_len; j++) {
+                                int j_selected = 0;
+                                for (size_t s = 0; s < sel_count; s++) if (selected[s] == (int)j) j_selected = 1;
+                                const char *size_j = j_selected ? new_size : g_app.customs[j].size;
+                                if (strcmp(size_i ? size_i : "80x80", size_j ? size_j : "80x80") == 0 &&
+                                    _stricmp(g_app.customs[i].new_code ? g_app.customs[i].new_code : "",
+                                             g_app.customs[j].new_code ? g_app.customs[j].new_code : "") == 0) {
+                                    duplicate = 1;
+                                }
+                            }
+                        }
+                        if (duplicate) {
+                            MessageBoxW(hwnd, L"That change would create a duplicate custom name and size.",
+                                        L"DS Style Card Companion", MB_OK | MB_ICONWARNING);
+                            free(new_size);
+                            free(selected);
+                            refresh_custom_list();
+                            return 0;
+                        }
+                        for (size_t s = 0; s < sel_count; s++) {
+                            int idx = selected[s];
+                            if (idx >= 0 && (size_t)idx < g_app.customs_len) {
+                                free(g_app.customs[idx].size);
+                                g_app.customs[idx].size = xstrdup(new_size && new_size[0] ? new_size : "80x80");
+                                free(g_app.customs[idx].crop_json);
+                                g_app.customs[idx].crop_json = xstrdup("null");
+                            }
+                        }
+                        free(new_size);
+                        free(selected);
+                        HWND pane2 = g_app.panes[2];
+                        HWND zoom_h = GetDlgItem(pane2, IDC_C_ZOOM);
+                        HWND move_x_h = GetDlgItem(pane2, IDC_C_MOVEX);
+                        HWND move_y_h = GetDlgItem(pane2, IDC_C_MOVEY);
+                        if (zoom_h) SendMessageW(zoom_h, TBM_SETPOS, TRUE, 100);
+                        if (move_x_h) SendMessageW(move_x_h, TBM_SETPOS, TRUE, 100);
+                        if (move_y_h) SendMessageW(move_y_h, TBM_SETPOS, TRUE, 100);
+                        refresh_custom_list();
+                        save_settings();
+                        on_custom_selection_changed();
+                    }
+                    return 0;
+                }
+                case IDC_C_LAYOUT:
+                    if (code == CBN_SELCHANGE) {
+                        refresh_custom_preview();
+                        save_settings();
+                    }
+                    return 0;
+                case IDC_X_REMOVE: {
+                    HWND list = GetDlgItem(g_app.panes[3], IDC_X_LIST);
+                    size_t sel_count = 0;
+                    int *selected = list ? listview_selected_data(list, &sel_count) : NULL;
+                    for (size_t s = sel_count; s-- > 0;) {
+                        int idx = selected[s];
+                        if (idx < 0 || (size_t)idx >= g_app.exceptions_len) continue;
+                        ExceptionEntry *e = &g_app.exceptions[idx];
+                        free(e->title); free(e->size); free(e->provider); free(e->label);
+                        free(e->source); free(e->local_path); free(e->crop_json);
+                        memmove(&g_app.exceptions[idx], &g_app.exceptions[idx + 1],
+                                (g_app.exceptions_len - (size_t)idx - 1) * sizeof(ExceptionEntry));
+                        g_app.exceptions_len--;
+                    }
+                    free(selected);
+                    if (sel_count > 0) {
+                        refresh_exceptions_list();
+                        save_settings();
                     }
                     return 0;
                 }
@@ -3793,40 +6574,56 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     start_custom_build();
                     return 0;
                 case IDC_C_SCAN: {
+                    if (g_app.scan_thread) return 0;
                     char folder[1024];
                     if (!pick_folder(hwnd, folder, sizeof(folder))) return 0;
+                    ScanDialogResult options;
+                    memset(&options, 0, sizeof(options));
+                    options.root = xstrdup(folder);
+                    if (!show_scan_dialog(hwnd, folder, &options)) {
+                        free(options.root);
+                        return 0;
+                    }
                     ScanJob *job = calloc(1, sizeof(ScanJob));
-                    if (!job) return 0;
+                    if (!job) {
+                        free(options.root);
+                        free(options.folder);
+                        for (size_t i = 0; i < options.size_count; i++) free(options.sizes[i]);
+                        free(options.sizes);
+                        return 0;
+                    }
                     HWND cpane = g_app.panes[2];
-                    char *source_label = combo_text(GetDlgItem(cpane, IDC_C_SCAN_SOURCE));
-                    job->folder = xstrdup(source_label && strcmp(source_label, "Gameplay Screenshot") == 0
-                                              ? "Named_Snaps"
-                                              : (source_label && strcmp(source_label, "Title Screen") == 0
-                                                     ? "Named_Titles" : "Named_Boxarts"));
-                    free(source_label);
-                    job->root = xstrdup(folder);
-                    job->sizes = malloc(2 * sizeof(char *));
-                    job->size_count = 0;
-                    if (SendMessageW(GetDlgItem(cpane, IDC_C_SCAN_80), BM_GETCHECK, 0, 0) == BST_CHECKED) {
-                        job->sizes[job->size_count++] = xstrdup("80x80");
-                    }
-                    if (SendMessageW(GetDlgItem(cpane, IDC_C_SCAN_120), BM_GETCHECK, 0, 0) == BST_CHECKED) {
-                        job->sizes[job->size_count++] = xstrdup("120x80");
-                    }
-                    if (job->size_count == 0) job->sizes[job->size_count++] = xstrdup("80x80");
-                    job->include_gba = SendMessageW(GetDlgItem(cpane, IDC_C_SCAN_GBA), BM_GETCHECK, 0, 0) == BST_CHECKED;
-                    job->use_hash = SendMessageW(GetDlgItem(cpane, IDC_C_SCAN_HASH), BM_GETCHECK, 0, 0) == BST_CHECKED;
-                    job->auto_fallback = SendMessageW(GetDlgItem(cpane, IDC_C_SCAN_AUTO), BM_GETCHECK, 0, 0) == BST_CHECKED;
+                    job->folder = options.folder;
+                    options.folder = NULL;
+                    job->root = options.root;
+                    options.root = NULL;
+                    job->sizes = options.sizes;
+                    options.sizes = NULL;
+                    job->size_count = options.size_count;
+                    job->include_gba = options.include_gba;
+                    job->use_hash = options.use_hash;
+                    job->auto_fallback = options.auto_fallback;
                     HWND prio = GetDlgItem(g_app.panes[6], IDC_SET_LOCAL_PRIORITY);
                     job->local_priority = prio && SendMessageW(prio, BM_GETCHECK, 0, 0) == BST_CHECKED;
                     g_app.scan_cancel_flag = 0;
                     EnableWindow(GetDlgItem(cpane, IDC_C_SCAN), FALSE);
+                    ShowWindow(GetDlgItem(cpane, IDC_C_SCAN_CANCEL), SW_SHOW);
                     EnableWindow(GetDlgItem(cpane, IDC_C_SCAN_CANCEL), TRUE);
                     g_app.scan_thread = CreateThread(NULL, 0, scan_thread, job, 0, NULL);
                     if (!g_app.scan_thread) {
                         EnableWindow(GetDlgItem(cpane, IDC_C_SCAN), TRUE);
                         EnableWindow(GetDlgItem(cpane, IDC_C_SCAN_CANCEL), FALSE);
+                        ShowWindow(GetDlgItem(cpane, IDC_C_SCAN_CANCEL), SW_HIDE);
+                        for (size_t i = 0; i < job->size_count; i++) free(job->sizes[i]);
+                        free(job->sizes);
+                        free(job->root);
+                        free(job->folder);
+                        free(job);
                     }
+                    free(options.root);
+                    free(options.folder);
+                    for (size_t i = 0; i < options.size_count; i++) free(options.sizes[i]);
+                    free(options.sizes);
                     return 0;
                 }
                 case IDC_C_SCAN_CANCEL:
@@ -3960,8 +6757,10 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                  "Could not save settings: %s",
                                  g_app.config_path ? g_app.config_path : "?");
                         set_text(g_app.status, status);
+                        if (g_app.settings_saved_label) set_text(g_app.settings_saved_label, "");
                     } else {
                         set_text(g_app.status, "Saved.");
+                        if (g_app.settings_saved_label) set_text(g_app.settings_saved_label, "\xE2\x9C\x93");
                     }
                     return 0;
                 }
@@ -3982,6 +6781,38 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         set_text(g_app.status, g_app.providers.last_error);
                     }
                     dsscc_provider_results_free(&out);
+                    return 0;
+                }
+                case IDC_SET_SHOW_TGDB:
+                case IDC_SET_SHOW_IGDB_SECRET:
+                case IDC_SET_SHOW_SS_PASS:
+                case IDC_SET_SHOW_SS_PASS2: {
+                    int edit_id = id == IDC_SET_SHOW_TGDB ? IDC_SET_TGDB
+                                  : id == IDC_SET_SHOW_IGDB_SECRET ? IDC_SET_IGDB_SECRET
+                                  : id == IDC_SET_SHOW_SS_PASS ? IDC_SET_SS_PASS
+                                                               : IDC_SET_SS_USERPASS;
+                    HWND settings_pane = g_app.panes[6];
+                    HWND edit = settings_pane ? GetDlgItem(settings_pane, edit_id) : NULL;
+                    HWND btn = settings_pane ? GetDlgItem(settings_pane, id) : NULL;
+                    if (edit && btn) {
+                        LRESULT pw = SendMessageW(edit, EM_GETPASSWORDCHAR, 0, 0);
+                        int show = pw != 0;
+                        SendMessageW(edit, EM_SETPASSWORDCHAR, show ? 0 : (WPARAM)'*', 0);
+                        SetWindowTextW(btn, show ? L"Hide" : L"Show");
+                        InvalidateRect(btn, NULL, TRUE);
+                        InvalidateRect(edit, NULL, TRUE);
+                    }
+                    return 0;
+                }
+                case IDC_SET_LINK_TGDB:
+                case IDC_SET_LINK_IGDB:
+                case IDC_SET_LINK_SS: {
+                    const wchar_t *url = id == IDC_SET_LINK_TGDB
+                                             ? L"https://thegamesdb.net/?tab=api"
+                                             : id == IDC_SET_LINK_IGDB
+                                                   ? L"https://dev.twitch.tv/console/apps"
+                                                   : L"https://www.screenscraper.fr/webapi2.php";
+                    ShellExecuteW(hwnd, L"open", url, NULL, NULL, SW_SHOWNORMAL);
                     return 0;
                 }
             }
@@ -4006,6 +6837,51 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_APP_ESV_DONE:
             apply_esv_done((EsvDone *)lp);
             return 0;
+        case WM_APP_BUILD_PREVIEW_DONE: {
+            BuildPreviewJob *job = (BuildPreviewJob *)lp;
+            HWND pane = g_app.panes[0];
+            HWND loading = pane ? GetDlgItem(pane, IDC_B_LOADBAR) : NULL;
+            if (loading) {
+                SendMessageW(loading, PBM_SETMARQUEE, FALSE, 0);
+                ShowWindow(loading, SW_HIDE);
+            }
+            if (job->generation == g_build_preview_generation && job->pixels) {
+                dsscc_pixels_free(&g_app.build_source);
+                g_app.build_source = *job->pixels;
+                free(job->pixels);
+                job->pixels = NULL;
+                g_app.build_has_source = 1;
+                refresh_build_preview();
+                if (g_app.gba_preview_info) {
+                    char *size_text = pane ? combo_text(GetDlgItem(pane, IDC_B_SIZE)) : NULL;
+                    char info[512];
+                    snprintf(info, sizeof(info), "%s - %s - %s",
+                             job->provider ? job->provider : "",
+                             job->label ? job->label : "",
+                             size_text && size_text[0] ? size_text : "80x80");
+                    set_text(g_app.gba_preview_info, info);
+                    free(size_text);
+                }
+                set_text(g_app.status, "Build preview ready.");
+            } else if (job->generation == g_build_preview_generation) {
+                if (g_app.gba_preview_info) {
+                    set_text(g_app.gba_preview_info,
+                             "Change an artwork option or click Refresh Preview.");
+                }
+                if (g_app.providers.last_error[0]) {
+                    set_text(g_app.status, g_app.providers.last_error);
+                }
+            }
+            if (job->pixels) {
+                dsscc_pixels_free(job->pixels);
+                free(job->pixels);
+            }
+            free(job->provider);
+            free(job->folder);
+            free(job->label);
+            free(job);
+            return 0;
+        }
         case WM_APP_PROMPT: {
             char text[1024];
             snprintf(text, sizeof(text),
@@ -4054,13 +6930,43 @@ static int gui_main(HINSTANCE instance, HINSTANCE prev, LPSTR cmd, int show) {
     g_app.region_selected[1] = 1;
     g_app.region_selected[2] = 1;
     g_app.region_selected[3] = 1;
+    for (int i = 0; i < 4; i++) {
+        g_app.region_order[i] = i;
+        g_app.region_enabled[i] = 1;
+    }
     HRESULT com_hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     (void)com_hr;
+
+    /* Theme fonts and brushes (Segoe UI, mirroring the Python styles). */
+    g_theme_font_normal = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                    DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                    DEFAULT_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    g_theme_font_bold = CreateFontW(-13, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                                  DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                  DEFAULT_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    g_theme_font_section = CreateFontW(-16, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                     DEFAULT_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    g_theme_font_title = CreateFontW(-27, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                   DEFAULT_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    g_theme_font_muted = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                   DEFAULT_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    g_theme_font_small = CreateFontW(-11, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                     DEFAULT_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    g_app.brush_base = CreateSolidBrush(THEME_BASE);
+    g_app.brush_surface = CreateSolidBrush(THEME_SURFACE);
+    g_app.brush_control = CreateSolidBrush(THEME_CONTROL);
+    g_app.brush_field = CreateSolidBrush(THEME_FIELD);
+    g_app.logo_bitmap = load_logo_bitmap(instance);
 
     INITCOMMONCONTROLSEX icc;
     memset(&icc, 0, sizeof(icc));
     icc.dwSize = sizeof(icc);
-    icc.dwICC = ICC_TAB_CLASSES | ICC_PROGRESS_CLASS | ICC_BAR_CLASSES;
+    icc.dwICC = ICC_TAB_CLASSES | ICC_PROGRESS_CLASS | ICC_BAR_CLASSES |
+                ICC_LISTVIEW_CLASSES;
     InitCommonControlsEx(&icc);
 
     g_app.exe_dir = exe_directory_utf8();
@@ -4103,24 +7009,42 @@ static int gui_main(HINSTANCE instance, HINSTANCE prev, LPSTR cmd, int show) {
     pane_class.lpfnWndProc = pane_proc;
     pane_class.hInstance = instance;
     pane_class.lpszClassName = L"DssccPane";
-    pane_class.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    pane_class.hbrBackground = g_app.brush_surface;
     RegisterClassW(&pane_class);
 
-    WNDCLASSW wc;
+    WNDCLASSW dialog_class;
+    memset(&dialog_class, 0, sizeof(dialog_class));
+    dialog_class.lpfnWndProc = themed_dialog_proc;
+    dialog_class.hInstance = instance;
+    dialog_class.lpszClassName = L"DssccDialog";
+    dialog_class.hbrBackground = g_app.brush_surface;
+    RegisterClassW(&dialog_class);
+
+    WNDCLASSEXW wc;
     memset(&wc, 0, sizeof(wc));
+    wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = main_proc;
     wc.hInstance = instance;
     wc.lpszClassName = L"DssccMainWindow";
     wc.hCursor = LoadCursorW(NULL, MAKEINTRESOURCEW(32512)); /* IDC_ARROW */
-    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
-    if (!RegisterClassW(&wc)) return 1;
+    wc.hbrBackground = g_app.brush_base;
+    wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(IDI_APPICON));
+    wc.hIconSm = wc.hIcon;
+    if (!RegisterClassExW(&wc)) return 1;
 
     g_app.main = CreateWindowExW(0, L"DssccMainWindow", L"DS Style Card Companion",
-                                 WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                                 CW_USEDEFAULT, CW_USEDEFAULT, 1180, 860,
+                                 WS_OVERLAPPEDWINDOW | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+                                 CW_USEDEFAULT, CW_USEDEFAULT, 1180, 830,
                                  NULL, NULL, instance, NULL);
     if (!g_app.main) return 1;
     ShowWindow(g_app.main, show);
+    /* Dark title bar, mirroring the Python app's DWM immersive dark mode. */
+    {
+        BOOL dark = TRUE;
+        if (DwmSetWindowAttribute(g_app.main, 20, &dark, sizeof(dark)) != S_OK) {
+            DwmSetWindowAttribute(g_app.main, 19, &dark, sizeof(dark));
+        }
+    }
     UpdateWindow(g_app.main);
 
     MSG message;

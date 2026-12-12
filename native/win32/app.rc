@@ -1,0 +1,7 @@
+#include <windows.h>
+
+#define IDI_APPICON 1001
+#define IDR_LOGO_PNG 201
+
+IDI_APPICON ICON "LogoSquareThumbnailScraper.ico"
+IDR_LOGO_PNG RCDATA "LogoBig.png"

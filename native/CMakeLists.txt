@@ -53,11 +53,12 @@ if(WIN32)
     win32/main.c
     win32/http_winhttp.c
     win32/image_wic.c
+    win32/app.rc
   )
   target_compile_definitions(dsscc_win32 PRIVATE UNICODE _UNICODE)
   if(MINGW)
     target_link_options(dsscc_win32 PRIVATE -municode)
   endif()
-  target_link_libraries(dsscc_win32 PRIVATE dsscc_core winhttp ole32 windowscodecs comctl32 gdi32 user32 shell32)
+  target_link_libraries(dsscc_win32 PRIVATE dsscc_core winhttp ole32 windowscodecs comctl32 gdi32 user32 shell32 dwmapi uxtheme)
   target_include_directories(dsscc_win32 PRIVATE include src)
 endif()
