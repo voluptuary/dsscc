@@ -1,9 +1,10 @@
-/* DS Style Card Companion — native Win32 GUI (step 5 of the port). */
+/* DS Style Card Companion — native Win32 GUI. */
 #include <windows.h>
 #include <commctrl.h>
 #include <direct.h>
 #include <shobjidl.h>
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,6 +14,7 @@
 #include "internal.h"
 #include "fs_walk.h"
 #include "dsscc/bmp.h"
+#include "dsscc/goomba.h"
 #include "dsscc/hash.h"
 #include "dsscc/image_ops.h"
 #include "dsscc/json.h"
@@ -29,6 +31,7 @@
 #define WM_APP_SCAN_DONE   (WM_APP + 104)
 #define WM_APP_PROMPT      (WM_APP + 105)
 #define WM_APP_STATUS      (WM_APP + 106)
+#define WM_APP_ESV_DONE    (WM_APP + 107)
 
 enum {
     IDC_TAB = 100,
@@ -53,7 +56,7 @@ enum {
     IDC_X_LIST, IDC_X_NOTE,
     /* ESV */
     IDC_E_FOLDER, IDC_E_BROWSE, IDC_E_LIST, IDC_E_STATUS,
-    IDC_E_TO_SAV, IDC_E_TO_ESV,
+    IDC_E_TO_SAV, IDC_E_TO_ESV, IDC_E_REFRESH,
     /* Image Converter */
     IDC_I_IMPORT, IDC_I_SOURCE, IDC_I_SIZE, IDC_I_ZOOM, IDC_I_MOVEX,
     IDC_I_MOVEY, IDC_I_PREVIEW, IDC_I_EXPORT, IDC_I_INFO,
@@ -359,6 +362,9 @@ typedef struct {
     DssccPixels converter_source;
     int converter_has_source;
     char *converter_path;
+
+    /* ESV conversion */
+    int esv_running;
 
     /* Scan prompt synchronization */
     HANDLE prompt_event;
@@ -848,6 +854,58 @@ static int pick_folder(HWND owner, char *out_utf8, size_t out_size) {
     DWORD options = 0;
     dialog->lpVtbl->GetOptions(dialog, &options);
     dialog->lpVtbl->SetOptions(dialog, options | FOS_PICKFOLDERS);
+    hr = dialog->lpVtbl->Show(dialog, owner);
+    int ok = 0;
+    if (SUCCEEDED(hr)) {
+        IShellItem *item = NULL;
+        if (SUCCEEDED(dialog->lpVtbl->GetResult(dialog, &item)) && item) {
+            PWSTR path = NULL;
+            if (SUCCEEDED(item->lpVtbl->GetDisplayName(item, SIGDN_FILESYSPATH, &path)) && path) {
+                char *utf8 = wide_to_utf8(path);
+                if (utf8) {
+                    snprintf(out_utf8, out_size, "%s", utf8);
+                    free(utf8);
+                    ok = 1;
+                }
+                CoTaskMemFree(path);
+            }
+            item->lpVtbl->Release(item);
+        }
+    }
+    dialog->lpVtbl->Release(dialog);
+    return ok;
+}
+
+static int pick_save_file_esv(HWND owner, const char *initial_dir_utf8,
+                              const char *default_name_utf8,
+                              char *out_utf8, size_t out_size) {
+    IFileSaveDialog *dialog = NULL;
+    HRESULT hr = CoCreateInstance(&CLSID_FileSaveDialog, NULL, CLSCTX_INPROC_SERVER,
+                                  &IID_IFileSaveDialog, (void **)&dialog);
+    if (FAILED(hr) || !dialog) return 0;
+    COMDLG_FILTERSPEC filters[] = {{L"Jagoomba Color saves", L"*.esv"}};
+    dialog->lpVtbl->SetFileTypes(dialog, 1, filters);
+    dialog->lpVtbl->SetFileTypeIndex(dialog, 1);
+    dialog->lpVtbl->SetDefaultExtension(dialog, L"esv");
+    if (default_name_utf8 && default_name_utf8[0]) {
+        wchar_t *wide = utf8_to_wide(default_name_utf8);
+        if (wide) {
+            dialog->lpVtbl->SetFileName(dialog, wide);
+            free(wide);
+        }
+    }
+    if (initial_dir_utf8 && initial_dir_utf8[0]) {
+        wchar_t *wide = utf8_to_wide(initial_dir_utf8);
+        if (wide) {
+            IShellItem *folder_item = NULL;
+            if (SUCCEEDED(SHCreateItemFromParsingName(wide, NULL, &IID_IShellItem,
+                                                     (void **)&folder_item)) && folder_item) {
+                dialog->lpVtbl->SetFolder(dialog, folder_item);
+                folder_item->lpVtbl->Release(folder_item);
+            }
+            free(wide);
+        }
+    }
     hr = dialog->lpVtbl->Show(dialog, owner);
     int ok = 0;
     if (SUCCEEDED(hr)) {
@@ -1790,10 +1848,13 @@ typedef struct {
 typedef struct {
     GbaTask *tasks;
     size_t count;
+    GbaEntry *views; /* borrowed-entry views backing tasks[i].entry; freed by the worker */
     char *run_dir;
     char *provider;
     char *source;
 } GbaBuildJob;
+
+typedef struct { size_t made; size_t missed; char *run_dir; int cancelled; } GbaDone;
 
 static char *read_file_text(const char *path, size_t *len_out) {
     FILE *file = fopen(path, "rb");
@@ -2041,7 +2102,6 @@ static DWORD WINAPI gba_build_thread(LPVOID param) {
         else missed++;
         dsscc_pixels_free(&thumb);
     }
-    typedef struct { size_t made; size_t missed; char *run_dir; int cancelled; } GbaDone;
     GbaDone *done = calloc(1, sizeof(GbaDone));
     if (done) {
         done->made = made;
@@ -2053,6 +2113,7 @@ static DWORD WINAPI gba_build_thread(LPVOID param) {
     }
     for (size_t i = 0; i < job->count; i++) free(job->tasks[i].size_name);
     free(job->tasks);
+    free(job->views);
     free(job->run_dir);
     free(job->provider);
     free(job->source);
@@ -2200,12 +2261,8 @@ static void start_gba_build(void) {
         views[i].code = g_app.gba_codes[lib_index];
         tasks[i].entry = &views[i];
     }
-    /* views[] leak is intentional for the thread lifetime; freed by the
-     * completion handler via the job's views pointer stored in run_dir slot
-     * is not available, so free happens in apply_gba_done through a global. */
-    /* (Simplest correct approach: keep views in a static leaked by design
-     * for one build; builds are infrequent and entries borrow app strings.) */
-    /* NOTE: views array itself is leaked per build (small). Acceptable v1. */
+    /* Ownership of views[] transfers to the job; the worker frees it after
+     * the last task (entries borrow g_app strings, which outlive the build). */
     char run_dir[1024];
     {
         char stamp[64];
@@ -2226,6 +2283,7 @@ static void start_gba_build(void) {
     }
     job->tasks = tasks;
     job->count = tasks_len;
+    job->views = views;
     job->run_dir = xstrdup(run_dir);
     job->provider = combo_text(GetDlgItem(pane, IDC_B_PROVIDER));
     char *source_label = combo_text(GetDlgItem(pane, IDC_B_SOURCE));
@@ -2252,7 +2310,6 @@ static void start_gba_build(void) {
 }
 
 static void apply_gba_done(void *opaque) {
-    typedef struct { size_t made; size_t missed; char *run_dir; int cancelled; } GbaDone;
     GbaDone *done = (GbaDone *)opaque;
     g_app.build_thread = NULL;
     EnableWindow(GetDlgItem(g_app.panes[0], IDC_B_BUILD), TRUE);
@@ -2477,19 +2534,20 @@ static void build_exceptions_pane(HWND pane) {
 
 static void build_esv_pane(HWND pane) {
     make_label("ESV <-> SAV Conversion", 14, 14, 500, 22, pane, -1);
-    make_label("Folder", 14, 48, 80, 20, pane, -1);
+    make_label("SAVER folder", 14, 48, 100, 20, pane, -1);
     make_control(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP,
-                 100, 46, 560, 24, pane, IDC_E_FOLDER);
-    make_button("Browse...", 676, 44, 140, 28, pane, IDC_E_BROWSE);
+                 120, 46, 460, 24, pane, IDC_E_FOLDER);
+    make_button("Choose SD Root...", 592, 44, 160, 28, pane, IDC_E_BROWSE);
+    make_button("Refresh Scan", 764, 44, 140, 28, pane, IDC_E_REFRESH);
     make_control(L"LISTBOX", L"",
-                 WS_CHILD | WS_VISIBLE | WS_BORDER | LBS_HASSTRINGS | WS_VSCROLL | LBS_NOTIFY,
-                 14, 86, 800, 280, pane, IDC_E_LIST);
-    HWND sav_btn = make_button("Convert Selected to SAV", 14, 384, 240, 32, pane, IDC_E_TO_SAV);
-    HWND esv_btn = make_button("Convert Selected to ESV", 270, 384, 240, 32, pane, IDC_E_TO_ESV);
+                 WS_CHILD | WS_VISIBLE | WS_BORDER | LBS_HASSTRINGS | WS_VSCROLL |
+                 LBS_NOTIFY | LBS_EXTENDEDSEL,
+                 14, 86, 890, 280, pane, IDC_E_LIST);
+    HWND sav_btn = make_button("Convert ESV -> SAV", 14, 384, 240, 32, pane, IDC_E_TO_SAV);
+    HWND esv_btn = make_button("Convert SAV -> ESV", 270, 384, 240, 32, pane, IDC_E_TO_ESV);
     EnableWindow(sav_btn, FALSE);
     EnableWindow(esv_btn, FALSE);
-    make_label("Conversion engine arrives with step 6 of the native port; "
-               "folder listing above is functional now.",
+    make_label("SAVER folder not found; choose an SD card root.",
                14, 430, 800, 40, pane, IDC_E_STATUS);
 }
 
@@ -2628,8 +2686,167 @@ static void read_settings_controls(void) {
 }
 
 /* ------------------------------------------------------------------ */
-/* ESV listing (conversion engine lands in step 6)                     */
+/* ESV <-> SAV listing and conversion                                  */
 /* ------------------------------------------------------------------ */
+
+static const char *esv_base_name(const char *path) {
+    const char *base = path;
+    const char *slash = strrchr(path, '\\');
+    const char *fwd = strrchr(path, '/');
+    if (fwd && (!slash || fwd > slash)) slash = fwd;
+    if (slash) base = slash + 1;
+    return base;
+}
+
+static char *esv_dir_name(const char *path) {
+    const char *base = esv_base_name(path);
+    size_t len = (size_t)(base - path);
+    while (len > 0 && (path[len - 1] == '\\' || path[len - 1] == '/')) {
+        if (len == 1) break; /* keep a bare root slash */
+        len--;
+    }
+    if (len == 0) return xstrdup(".");
+    char *dir = malloc(len + 1);
+    if (!dir) return NULL;
+    memcpy(dir, path, len);
+    dir[len] = '\0';
+    return dir;
+}
+
+static char *esv_stem_of(const char *path) {
+    const char *base = esv_base_name(path);
+    const char *dot = strrchr(base, '.');
+    if (!dot || dot == base) return xstrdup(base);
+    size_t len = (size_t)(dot - base);
+    char *stem = malloc(len + 1);
+    if (!stem) return NULL;
+    memcpy(stem, base, len);
+    stem[len] = '\0';
+    return stem;
+}
+
+static char *esv_join_path(const char *dir, const char *name) {
+    size_t ld = strlen(dir), ln = strlen(name);
+    int slash = ld == 0 || (dir[ld - 1] != '\\' && dir[ld - 1] != '/');
+    char *out = malloc(ld + ln + 2);
+    if (!out) return NULL;
+    memcpy(out, dir, ld);
+    size_t pos = ld;
+    if (slash) out[pos++] = '\\';
+    memcpy(out + pos, name, ln + 1);
+    return out;
+}
+
+static int esv_is_dir(const char *path) {
+    DWORD attrs = GetFileAttributesA(path);
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+static int esv_file_exists(const char *path) {
+    DWORD attrs = GetFileAttributesA(path);
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+static int esv_has_suffix(const char *path, const char *suffix) {
+    const char *base = esv_base_name(path);
+    const char *dot = strrchr(base, '.');
+    return dot && _stricmp(dot, suffix) == 0;
+}
+
+static int esv_ieq(const char *a, const char *b) {
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
+static char *esv_with_esv_suffix(const char *path) {
+    const char *base = esv_base_name(path);
+    const char *dot = strrchr(base, '.');
+    size_t stem_len = (dot && dot != base) ? (size_t)(dot - path) : strlen(path);
+    char *out = malloc(stem_len + 5);
+    if (!out) return NULL;
+    memcpy(out, path, stem_len);
+    memcpy(out + stem_len, ".esv", 5);
+    return out;
+}
+
+static char *esv_trimmed(const char *text) {
+    const char *start = text ? text : "";
+    while (*start && isspace((unsigned char)*start)) start++;
+    size_t len = strlen(start);
+    while (len > 0 && isspace((unsigned char)start[len - 1])) len--;
+    char *out = malloc(len + 1);
+    if (!out) return NULL;
+    memcpy(out, start, len);
+    out[len] = '\0';
+    return out;
+}
+
+static char **esv_selected_files(size_t *count_out) {
+    *count_out = 0;
+    HWND list = GetDlgItem(g_app.panes[4], IDC_E_LIST);
+    if (!list) return NULL;
+    int total = (int)SendMessageW(list, LB_GETCOUNT, 0, 0);
+    if (total <= 0) return NULL;
+    int *selected = malloc((size_t)total * sizeof(int));
+    if (!selected) return NULL;
+    int count = (int)SendMessageW(list, LB_GETSELITEMS, (WPARAM)total, (LPARAM)selected);
+    if (count <= 0) {
+        free(selected);
+        return NULL;
+    }
+    char **files = calloc((size_t)count, sizeof(char *));
+    if (!files) {
+        free(selected);
+        return NULL;
+    }
+    size_t filled = 0;
+    for (int i = 0; i < count; i++) {
+        int len = (int)SendMessageW(list, LB_GETTEXTLEN, (WPARAM)selected[i], 0);
+        if (len < 0) continue;
+        wchar_t *wide = malloc(((size_t)len + 1) * sizeof(wchar_t));
+        if (!wide) continue;
+        SendMessageW(list, LB_GETTEXT, (WPARAM)selected[i], (LPARAM)wide);
+        char *utf8 = wide_to_utf8(wide);
+        free(wide);
+        if (utf8) files[filled++] = utf8;
+    }
+    free(selected);
+    if (filled == 0) {
+        free(files);
+        return NULL;
+    }
+    *count_out = filled;
+    return files;
+}
+
+static void esv_free_files(char **files, size_t count) {
+    if (!files) return;
+    for (size_t i = 0; i < count; i++) free(files[i]);
+    free(files);
+}
+
+static void esv_update_buttons(void) {
+    HWND pane = g_app.panes[4];
+    if (!pane) return;
+    int has_esv = 0, has_sav = 0;
+    if (!g_app.esv_running) {
+        size_t count = 0;
+        char **files = esv_selected_files(&count);
+        for (size_t i = 0; i < count; i++) {
+            if (esv_has_suffix(files[i], ".esv")) has_esv = 1;
+            else if (esv_has_suffix(files[i], ".sav")) has_sav = 1;
+        }
+        esv_free_files(files, count);
+    }
+    HWND extract_btn = GetDlgItem(pane, IDC_E_TO_SAV);
+    HWND build_btn = GetDlgItem(pane, IDC_E_TO_ESV);
+    if (extract_btn) EnableWindow(extract_btn, has_esv && !has_sav);
+    if (build_btn) EnableWindow(build_btn, has_sav);
+}
 
 typedef struct {
     HWND list;
@@ -2637,13 +2854,12 @@ typedef struct {
     size_t sav_count;
 } EsvWalkCtx;
 
+/* Direct children only, matching the Python scan: prune subdirectories. */
 static int esv_walk_cb(void *ctx, const char *path, int is_dir) {
     EsvWalkCtx *walk = (EsvWalkCtx *)ctx;
-    if (is_dir) return 0;
-    const char *dot = strrchr(path, '.');
-    if (!dot) return 0;
-    int is_esv = _stricmp(dot, ".esv") == 0;
-    int is_sav = _stricmp(dot, ".sav") == 0;
+    if (is_dir) return 1;
+    int is_esv = esv_has_suffix(path, ".esv");
+    int is_sav = esv_has_suffix(path, ".sav");
     if (!is_esv && !is_sav) return 0;
     if (is_esv) walk->esv_count++;
     else walk->sav_count++;
@@ -2656,17 +2872,648 @@ static int esv_walk_cb(void *ctx, const char *path, int is_dir) {
 }
 
 static void refresh_esv_list(void) {
-    HWND list = GetDlgItem(g_app.panes[4], IDC_E_LIST);
-    HWND folder_edit = GetDlgItem(g_app.panes[4], IDC_E_FOLDER);
-    char *folder = get_text(folder_edit);
+    HWND pane = g_app.panes[4];
+    if (!pane) return;
+    HWND list = GetDlgItem(pane, IDC_E_LIST);
+    HWND folder_edit = GetDlgItem(pane, IDC_E_FOLDER);
+    char *folder = folder_edit ? esv_trimmed(get_text(folder_edit)) : NULL;
+    if (folder_edit && !folder) folder = xstrdup("");
     SendMessageW(list, LB_RESETCONTENT, 0, 0);
     EsvWalkCtx walk = {0};
     walk.list = list;
-    if (folder && folder[0]) dsscc_walk_tree(folder, esv_walk_cb, &walk);
-    char status[256];
-    snprintf(status, sizeof(status), "Found %zu ESV and %zu SAV files.", walk.esv_count, walk.sav_count);
-    set_text(GetDlgItem(g_app.panes[4], IDC_E_STATUS), status);
+    int found = folder && folder[0] && esv_is_dir(folder);
+    if (found) dsscc_walk_tree(folder, esv_walk_cb, &walk);
+    if (!found) {
+        set_text(GetDlgItem(pane, IDC_E_STATUS),
+                 "SAVER folder not found; choose an SD card root.");
+    } else {
+        char status[256];
+        snprintf(status, sizeof(status), "Found %zu ESV and %zu SAV files.",
+                 walk.esv_count, walk.sav_count);
+        set_text(GetDlgItem(pane, IDC_E_STATUS), status);
+    }
     free(folder);
+    esv_update_buttons();
+}
+
+static void esv_append_failure(StrBuf *failures, int *failure_count, const char *line) {
+    if (sb_puts(failures, line) != 0) return;
+    sb_putc(failures, '\n');
+    (*failure_count)++;
+}
+
+typedef struct {
+    char *status;
+    char *failures; /* newline-joined lines, or NULL */
+    char *error;
+} EsvDone;
+
+static void esv_post_done(const char *status, const char *failures, const char *error) {
+    EsvDone *done = calloc(1, sizeof(EsvDone));
+    if (!done) return;
+    done->status = xstrdup(status ? status : "");
+    done->failures = failures && failures[0] ? xstrdup(failures) : NULL;
+    done->error = error && error[0] ? xstrdup(error) : NULL;
+    PostMessageW(g_app.main, WM_APP_ESV_DONE, 0, (LPARAM)done);
+}
+
+static void apply_esv_done(EsvDone *done) {
+    HWND pane = g_app.panes[4];
+    g_app.esv_running = 0;
+    if (pane) {
+        EnableWindow(GetDlgItem(pane, IDC_E_BROWSE), TRUE);
+        EnableWindow(GetDlgItem(pane, IDC_E_REFRESH), TRUE);
+    }
+    refresh_esv_list();
+    if (pane && done->status && done->status[0]) {
+        set_text(GetDlgItem(pane, IDC_E_STATUS), done->status);
+    }
+    esv_update_buttons();
+    if (done->error) {
+        char text[1536];
+        snprintf(text, sizeof(text), "Save conversion failed:\n%s", done->error);
+        wchar_t *wide = utf8_to_wide(text);
+        MessageBoxW(g_app.main, wide ? wide : L"", L"DS Style Card Companion",
+                    MB_OK | MB_ICONERROR);
+        free(wide);
+    } else if (done->failures) {
+        /* Mirror the Python warning: status plus the first 12 failures. */
+        StrBuf text = {0};
+        sb_puts(&text, done->status ? done->status : "");
+        sb_puts(&text, "\n\n");
+        int shown = 0;
+        const char *cursor = done->failures;
+        while (*cursor && shown < 12) {
+            const char *newline = strchr(cursor, '\n');
+            size_t line_len = newline ? (size_t)(newline - cursor) : strlen(cursor);
+            for (size_t i = 0; i < line_len; i++) sb_putc(&text, cursor[i]);
+            if (newline) sb_putc(&text, '\n');
+            shown++;
+            cursor = newline ? newline + 1 : cursor + line_len;
+        }
+        wchar_t *wide = utf8_to_wide(text.buf ? text.buf : "");
+        MessageBoxW(g_app.main, wide ? wide : L"", L"DS Style Card Companion",
+                    MB_OK | MB_ICONWARNING);
+        free(wide);
+        sb_free(&text);
+    }
+    free(done->status);
+    free(done->failures);
+    free(done->error);
+    free(done);
+}
+
+static int esv_begin_conversion(const char *heading) {
+    if (g_app.esv_running) return 0;
+    g_app.esv_running = 1;
+    HWND pane = g_app.panes[4];
+    if (pane) {
+        EnableWindow(GetDlgItem(pane, IDC_E_BROWSE), FALSE);
+        EnableWindow(GetDlgItem(pane, IDC_E_REFRESH), FALSE);
+        set_text(GetDlgItem(pane, IDC_E_STATUS), heading);
+    }
+    esv_update_buttons();
+    post_progress("ESV <-> SAV Conversion", 0, 1, heading);
+    return 1;
+}
+
+static int esv_confirm_conversion(HWND owner) {
+    return MessageBoxW(owner,
+                       L"Save conversion can lose data, especially when overwriting or merging. "
+                       L"RTC data is not preserved between SAV and ESV files. Back up your .sav and .esv files "
+                       L"before continuing. Proceed?",
+                       L"DS Style Card Companion", MB_YESNO | MB_ICONWARNING) == IDYES;
+}
+
+typedef struct {
+    char **files;
+    size_t count;
+} EsvExtractJob;
+
+static DWORD WINAPI esv_extract_thread(LPVOID param) {
+    EsvExtractJob *job = (EsvExtractJob *)param;
+    StrBuf failures = {0};
+    int failure_count = 0;
+    size_t converted = 0;
+    char err[512];
+    char line[1200];
+    for (size_t i = 0; i < job->count; i++) {
+        const char *path = job->files[i];
+        post_progress("ESV <-> SAV Conversion", (long)i, (long)job->count,
+                      esv_base_name(path));
+        err[0] = '\0';
+        uint8_t *data = NULL;
+        size_t len = 0;
+        if (dsscc_read_bounded_file(path, DSSCC_MAX_ARCHIVE_INPUT_SIZE, "The ESV archive",
+                                    &data, &len, err, sizeof(err)) != 0) {
+            snprintf(line, sizeof(line), "%s: %s", esv_base_name(path), err);
+            esv_append_failure(&failures, &failure_count, line);
+            continue;
+        }
+        DssccGoombaSaves saves = {0};
+        int extract_rc = dsscc_extract_goomba_saves(data, len, &saves, err, sizeof(err));
+        free(data);
+        if (extract_rc != 0) {
+            snprintf(line, sizeof(line), "%s: %s", esv_base_name(path), err);
+            esv_append_failure(&failures, &failure_count, line);
+            continue;
+        }
+        char *archive_stem = esv_stem_of(path);
+        char *dir = esv_dir_name(path);
+        for (size_t s = 0; s < saves.len; s++) {
+            DssccGoombaSave *save = &saves.items[s];
+            char dest_name[1100];
+            if (saves.len == 1) {
+                snprintf(dest_name, sizeof(dest_name), "%s.sav",
+                         archive_stem ? archive_stem : "");
+            } else {
+                char *title_filename = dsscc_save_filename(save->title);
+                int duplicates = 0;
+                for (size_t k = 0; k < saves.len; k++) {
+                    char *other = dsscc_save_filename(saves.items[k].title);
+                    if (other && title_filename && esv_ieq(other, title_filename)) duplicates++;
+                    free(other);
+                }
+                size_t core_len = title_filename ? strlen(title_filename) : 0;
+                if (core_len >= 4 && _stricmp(title_filename + core_len - 4, ".sav") == 0) {
+                    core_len -= 4;
+                }
+                if (duplicates > 1) {
+                    snprintf(dest_name, sizeof(dest_name), "%s_%.*s_%08X.sav",
+                             archive_stem ? archive_stem : "", (int)core_len,
+                             title_filename ? title_filename : "", save->checksum);
+                } else {
+                    snprintf(dest_name, sizeof(dest_name), "%s_%.*s.sav",
+                             archive_stem ? archive_stem : "", (int)core_len,
+                             title_filename ? title_filename : "");
+                }
+                free(title_filename);
+            }
+            char *dest = dir ? esv_join_path(dir, dest_name) : NULL;
+            if (!dest) continue;
+            if (esv_file_exists(dest)) {
+                snprintf(line, sizeof(line), "%s: already exists; left unchanged", dest);
+                esv_append_failure(&failures, &failure_count, line);
+            } else if (dsscc_write_bytes_atomic(dest, save->data, save->len) != 0) {
+                snprintf(line, sizeof(line), "%s: could not be written", dest);
+                esv_append_failure(&failures, &failure_count, line);
+            } else {
+                converted++;
+            }
+            free(dest);
+        }
+        free(archive_stem);
+        free(dir);
+        dsscc_goomba_saves_free(&saves);
+    }
+    char status[1024];
+    if (failure_count > 0) {
+        snprintf(status, sizeof(status),
+                 "Extracted %zu SAV file(s) beside the selected ESV archive(s). "
+                 "%d item(s) were not converted.",
+                 converted, failure_count);
+    } else {
+        snprintf(status, sizeof(status),
+                 "Extracted %zu SAV file(s) beside the selected ESV archive(s).",
+                 converted);
+    }
+    esv_free_files(job->files, job->count);
+    free(job);
+    esv_post_done(status, failures.buf, NULL);
+    sb_free(&failures);
+    return 0;
+}
+
+typedef struct {
+    char **files;
+    size_t count;
+    char *destination;
+    char *rom_root;
+} EsvBuildJob;
+
+static void esv_rom_progress(void *ctx, size_t current, size_t total, const char *path) {
+    (void)ctx;
+    char detail[1024];
+    if (current == 0) {
+        snprintf(detail, sizeof(detail), "Searching %s", path ? path : "");
+    } else {
+        snprintf(detail, sizeof(detail), "%s", path ? esv_base_name(path) : "");
+    }
+    post_progress("Indexing GB/GBC ROMs", (long)current, (long)total, detail);
+}
+
+static DWORD WINAPI esv_build_thread(LPVOID param) {
+    EsvBuildJob *job = (EsvBuildJob *)param;
+    StrBuf failures = {0};
+    int failure_count = 0;
+    char err[512];
+    char line[1200];
+    DssccGbRomIndex index;
+    memset(&index, 0, sizeof(index));
+    err[0] = '\0';
+    if (dsscc_scan_gb_rom_index(job->rom_root, esv_rom_progress, NULL,
+                                &index, err, sizeof(err)) != 0) {
+        esv_free_files(job->files, job->count);
+        free(job->destination);
+        free(job->rom_root);
+        free(job);
+        esv_post_done("", NULL, err);
+        sb_free(&failures);
+        return 0;
+    }
+    DssccGoombaSave *saves = NULL;
+    size_t saves_len = 0, saves_cap = 0;
+    uint32_t *seen = NULL;
+    size_t seen_len = 0, seen_cap = 0;
+    int rtc_omitted = 0;
+    int gameboy_mode = DSSCC_GB_MODE_GB;
+    for (size_t i = 0; i < job->count; i++) {
+        const char *save_path = job->files[i];
+        post_progress("ESV <-> SAV Conversion", (long)i, (long)job->count,
+                      esv_base_name(save_path));
+        err[0] = '\0';
+        const DssccGbRomInfo *info = NULL;
+        if (dsscc_match_save_to_rom_info(&index, save_path, &info,
+                                         err, sizeof(err)) != 0) {
+            snprintf(line, sizeof(line), "%s: %s",
+                     esv_base_name(save_path), err);
+            esv_append_failure(&failures, &failure_count, line);
+            continue;
+        }
+        int duplicate = 0;
+        for (size_t s = 0; s < seen_len; s++) {
+            if (seen[s] == info->checksum) duplicate = 1;
+        }
+        if (duplicate) {
+            snprintf(line, sizeof(line), "%s: another .sav for %s is already included",
+                     esv_base_name(save_path), info->title ? info->title : "");
+            esv_append_failure(&failures, &failure_count, line);
+            continue;
+        }
+        uint8_t *raw = NULL;
+        size_t raw_len = 0;
+        if (dsscc_read_bounded_file(save_path,
+                                    DSSCC_MAX_SAVE_SIZE + DSSCC_FLASHGBX_MBC3_RTC_SIZE,
+                                    "The SAV file", &raw, &raw_len,
+                                    err, sizeof(err)) != 0) {
+            snprintf(line, sizeof(line), "%s: %s",
+                     esv_base_name(save_path), err);
+            esv_append_failure(&failures, &failure_count, line);
+            continue;
+        }
+        uint8_t *converted = NULL;
+        size_t converted_len = 0;
+        int stripped = 0;
+        if (dsscc_strip_mbc3_rtc_trailer(raw, raw_len, info,
+                                         &converted, &converted_len, &stripped) != 0) {
+            free(raw);
+            snprintf(line, sizeof(line), "%s: could not process the save data",
+                     esv_base_name(save_path));
+            esv_append_failure(&failures, &failure_count, line);
+            continue;
+        }
+        free(raw);
+        if (stripped) rtc_omitted = 1;
+        if (info->cgb_compatible) gameboy_mode = DSSCC_GB_MODE_GBC_SGB;
+        if (seen_len == seen_cap) {
+            size_t nc = seen_cap ? seen_cap * 2 : 16;
+            uint32_t *grown = realloc(seen, nc * sizeof(uint32_t));
+            if (!grown) {
+                free(converted);
+                continue;
+            }
+            seen = grown;
+            seen_cap = nc;
+        }
+        seen[seen_len++] = info->checksum;
+        if (saves_len == saves_cap) {
+            size_t nc = saves_cap ? saves_cap * 2 : 16;
+            DssccGoombaSave *grown = realloc(saves, nc * sizeof(DssccGoombaSave));
+            if (!grown) {
+                free(converted);
+                continue;
+            }
+            saves = grown;
+            saves_cap = nc;
+        }
+        saves[saves_len].title = xstrdup(info->title ? info->title : "");
+        saves[saves_len].data = converted;
+        saves[saves_len].len = converted_len;
+        saves[saves_len].checksum = info->checksum;
+        saves_len++;
+    }
+    char status[1200];
+    const char *fatal_error = NULL;
+    if (saves_len == 0) {
+        if (failure_count > 0) {
+            snprintf(status, sizeof(status),
+                     "No selected SAV files could be matched to GB/GBC ROMs. "
+                     "%d SAV file(s) were skipped.",
+                     failure_count);
+        } else {
+            snprintf(status, sizeof(status),
+                     "No selected SAV files could be matched to GB/GBC ROMs.");
+        }
+        esv_post_done(status, failures.buf, NULL);
+    } else {
+        uint8_t *archive = NULL;
+        size_t archive_len = 0;
+        err[0] = '\0';
+        int have_archive = 0;
+        if (esv_file_exists(job->destination)) {
+            uint8_t *existing = NULL;
+            size_t existing_len = 0;
+            if (dsscc_read_bounded_file(job->destination,
+                                        DSSCC_MAX_ARCHIVE_INPUT_SIZE,
+                                        "The ESV archive", &existing, &existing_len,
+                                        err, sizeof(err)) == 0) {
+                have_archive = dsscc_merge_goomba_archive(
+                                   existing, existing_len, saves, saves_len,
+                                   gameboy_mode, &archive, &archive_len,
+                                   err, sizeof(err)) == 0;
+                free(existing);
+                if (!have_archive) fatal_error = err;
+            } else {
+                fatal_error = err;
+            }
+        } else {
+            have_archive = dsscc_build_goomba_archive(
+                               saves, saves_len, gameboy_mode,
+                               &archive, &archive_len, err, sizeof(err)) == 0;
+            if (!have_archive) fatal_error = err;
+        }
+        if (!have_archive) {
+            esv_post_done("", NULL, fatal_error);
+        } else if (dsscc_write_bytes_atomic(job->destination, archive,
+                                            archive_len) != 0) {
+            snprintf(err, sizeof(err), "%s: could not be written", job->destination);
+            esv_post_done("", NULL, err);
+        } else {
+            char tail[1024];
+            tail[0] = '\0';
+            if (rtc_omitted) {
+                strncat(tail, " RTC metadata was excluded because ESV archives store SRAM only.",
+                        sizeof(tail) - strlen(tail) - 1);
+            }
+            if (failure_count > 0) {
+                char skipped[128];
+                snprintf(skipped, sizeof(skipped), " %d SAV file(s) were skipped.",
+                         failure_count);
+                strncat(tail, skipped, sizeof(tail) - strlen(tail) - 1);
+            }
+            snprintf(status, sizeof(status), "Added %zu selected save(s) to %s.%s",
+                     saves_len, esv_base_name(job->destination), tail);
+            post_progress("ESV <-> SAV Conversion", 1, 1,
+                          esv_base_name(job->destination));
+            esv_post_done(status, failures.buf, NULL);
+        }
+        free(archive);
+    }
+    for (size_t i = 0; i < saves_len; i++) {
+        free(saves[i].title);
+        free(saves[i].data);
+    }
+    free(saves);
+    free(seen);
+    dsscc_gb_rom_index_free(&index);
+    esv_free_files(job->files, job->count);
+    free(job->destination);
+    free(job->rom_root);
+    free(job);
+    sb_free(&failures);
+    return 0;
+}
+
+static void start_esv_extract(HWND owner) {
+    if (g_app.esv_running) return;
+    size_t selected_count = 0;
+    char **selected = esv_selected_files(&selected_count);
+    char **files = NULL;
+    size_t count = 0, cap = 0;
+    for (size_t i = 0; i < selected_count; i++) {
+        if (!esv_has_suffix(selected[i], ".esv")) continue;
+        if (count == cap) {
+            size_t nc = cap ? cap * 2 : 8;
+            char **grown = realloc(files, nc * sizeof(char *));
+            if (!grown) break;
+            files = grown;
+            cap = nc;
+        }
+        files[count++] = selected[i];
+        selected[i] = NULL;
+    }
+    esv_free_files(selected, selected_count);
+    if (count == 0) {
+        free(files);
+        MessageBoxW(owner, L"Select one or more .esv files in the scanned list first.",
+                    L"DS Style Card Companion", MB_OK);
+        return;
+    }
+    if (!esv_confirm_conversion(owner)) {
+        esv_free_files(files, count);
+        return;
+    }
+    char heading[256];
+    snprintf(heading, sizeof(heading), "Preparing to extract %zu selected ESV archive(s)...",
+             count);
+    if (!esv_begin_conversion(heading)) {
+        esv_free_files(files, count);
+        return;
+    }
+    EsvExtractJob *job = calloc(1, sizeof(EsvExtractJob));
+    if (!job) {
+        g_app.esv_running = 0;
+        esv_update_buttons();
+        esv_free_files(files, count);
+        return;
+    }
+    job->files = files;
+    job->count = count;
+    HANDLE thread = CreateThread(NULL, 0, esv_extract_thread, job, 0, NULL);
+    if (!thread) {
+        g_app.esv_running = 0;
+        esv_update_buttons();
+        esv_free_files(files, count);
+        free(job);
+        return;
+    }
+    CloseHandle(thread);
+}
+
+static void start_esv_build(HWND owner) {
+    if (g_app.esv_running) return;
+    size_t selected_count = 0;
+    char **selected = esv_selected_files(&selected_count);
+    char **sav_files = NULL;
+    size_t sav_count = 0, sav_cap = 0;
+    char *esv_selection = NULL;
+    size_t esv_count = 0;
+    for (size_t i = 0; i < selected_count; i++) {
+        if (esv_has_suffix(selected[i], ".sav")) {
+            if (sav_count == sav_cap) {
+                size_t nc = sav_cap ? sav_cap * 2 : 8;
+                char **grown = realloc(sav_files, nc * sizeof(char *));
+                if (!grown) break;
+                sav_files = grown;
+                sav_cap = nc;
+            }
+            sav_files[sav_count++] = selected[i];
+            selected[i] = NULL;
+        } else if (esv_has_suffix(selected[i], ".esv")) {
+            esv_count++;
+            if (!esv_selection) {
+                esv_selection = selected[i];
+            } else {
+                free(selected[i]);
+            }
+            selected[i] = NULL;
+        }
+    }
+    esv_free_files(selected, selected_count);
+    if (sav_count == 0) {
+        free(sav_files);
+        free(esv_selection);
+        MessageBoxW(owner, L"Select one or more .sav files in the scanned list first.",
+                    L"DS Style Card Companion", MB_OK);
+        return;
+    }
+    if (esv_count > 1) {
+        esv_free_files(sav_files, sav_count);
+        free(esv_selection);
+        MessageBoxW(owner, L"Select at most one existing .esv archive as the merge destination.",
+                    L"DS Style Card Companion", MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    HWND pane = g_app.panes[4];
+    char *folder_raw = pane ? get_text(GetDlgItem(pane, IDC_E_FOLDER)) : NULL;
+    char *saver_folder = esv_trimmed(folder_raw ? folder_raw : "");
+    free(folder_raw);
+    if (!saver_folder) saver_folder = xstrdup("");
+    /* ROM root: two levels above SYSTEM/SAVER, else the folder itself. */
+    char *rom_root = NULL;
+    {
+        const char *folder_base = esv_base_name(saver_folder);
+        char *parent = esv_dir_name(saver_folder);
+        const char *parent_base = parent ? esv_base_name(parent) : "";
+        if (parent && esv_ieq(folder_base, "saver") && esv_ieq(parent_base, "system")) {
+            rom_root = esv_dir_name(parent);
+        }
+        free(parent);
+        if (!rom_root) rom_root = xstrdup(saver_folder);
+    }
+    /* Default archive name stem follows the emulator plugin when present. */
+    const char *emulator_stem = "gbc";
+    {
+        static const char *const stems[] = {"gbc", "gb", "jagoombacolor"};
+        char *parent = esv_dir_name(saver_folder);
+        char *plugin_dir = parent ? esv_join_path(parent, "PLUG") : NULL;
+        free(parent);
+        for (size_t i = 0; plugin_dir && i < sizeof(stems) / sizeof(stems[0]); i++) {
+            char plugin_name[64];
+            snprintf(plugin_name, sizeof(plugin_name), "%s.gba", stems[i]);
+            char *candidate = esv_join_path(plugin_dir, plugin_name);
+            if (candidate && esv_file_exists(candidate)) {
+                emulator_stem = stems[i];
+                free(candidate);
+                break;
+            }
+            free(candidate);
+        }
+        free(plugin_dir);
+    }
+
+    char *destination = NULL;
+    if (esv_selection) {
+        destination = esv_selection;
+        esv_selection = NULL;
+    } else {
+        char default_name[1100];
+        if (sav_count == 1) {
+            char *stem = esv_stem_of(sav_files[0]);
+            snprintf(default_name, sizeof(default_name), "%s.esv", stem ? stem : "");
+            free(stem);
+        } else {
+            snprintf(default_name, sizeof(default_name), "%s.esv", emulator_stem);
+        }
+        char *initial_dir = esv_dir_name(sav_files[0]);
+        char chosen[1100];
+        int picked = pick_save_file_esv(owner, initial_dir, default_name,
+                                        chosen, sizeof(chosen));
+        free(initial_dir);
+        if (!picked) {
+            free(saver_folder);
+            free(rom_root);
+            esv_free_files(sav_files, sav_count);
+            return;
+        }
+        destination = esv_with_esv_suffix(chosen);
+    }
+    if (!destination) {
+        free(saver_folder);
+        free(rom_root);
+        esv_free_files(sav_files, sav_count);
+        return;
+    }
+    if (esv_file_exists(destination)) {
+        char text[1200];
+        snprintf(text, sizeof(text),
+                 "Merge these saves into %s?\nExisting saves and savestates will be kept.",
+                 esv_base_name(destination));
+        wchar_t *wide = utf8_to_wide(text);
+        int answer = MessageBoxW(owner, wide ? wide : L"",
+                                 L"DS Style Card Companion", MB_YESNO | MB_ICONWARNING);
+        free(wide);
+        if (answer != IDYES) {
+            free(destination);
+            free(saver_folder);
+            free(rom_root);
+            esv_free_files(sav_files, sav_count);
+            return;
+        }
+    }
+    if (!esv_confirm_conversion(owner)) {
+        free(destination);
+        free(saver_folder);
+        free(rom_root);
+        esv_free_files(sav_files, sav_count);
+        return;
+    }
+    char heading[256];
+    snprintf(heading, sizeof(heading),
+             "Indexing GB/GBC ROMs for %zu selected SAV file(s)...", sav_count);
+    if (!esv_begin_conversion(heading)) {
+        free(destination);
+        free(saver_folder);
+        free(rom_root);
+        esv_free_files(sav_files, sav_count);
+        return;
+    }
+    free(saver_folder);
+    EsvBuildJob *job = calloc(1, sizeof(EsvBuildJob));
+    if (!job) {
+        g_app.esv_running = 0;
+        esv_update_buttons();
+        free(destination);
+        free(rom_root);
+        esv_free_files(sav_files, sav_count);
+        return;
+    }
+    job->files = sav_files;
+    job->count = sav_count;
+    job->destination = destination;
+    job->rom_root = rom_root;
+    HANDLE thread = CreateThread(NULL, 0, esv_build_thread, job, 0, NULL);
+    if (!thread) {
+        g_app.esv_running = 0;
+        esv_update_buttons();
+        esv_free_files(sav_files, sav_count);
+        free(destination);
+        free(rom_root);
+        free(job);
+        return;
+    }
+    CloseHandle(thread);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2684,7 +3531,7 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE: {
             /* Header */
-            HWND header_font = CreateFontW(-18, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+            HFONT header_font = CreateFontW(-18, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
                                            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                            DEFAULT_QUALITY, DEFAULT_PITCH, L"Segoe UI");
             HWND title = make_label("DS Style Card Companion", 18, 10, 500, 28, hwnd, -1);
@@ -2961,12 +3808,28 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case IDC_E_BROWSE: {
                     char folder[1024];
                     if (pick_folder(hwnd, folder, sizeof(folder))) {
-                        set_text(GetDlgItem(g_app.panes[4], IDC_E_FOLDER), folder);
+                        /* The picker chooses the SD root; saves live in SYSTEM/SAVER. */
+                        char saver[1200];
+                        size_t flen = strlen(folder);
+                        int trailing = flen > 0 && (folder[flen - 1] == '\\' || folder[flen - 1] == '/');
+                        snprintf(saver, sizeof(saver), "%s%sSYSTEM\\SAVER",
+                                 folder, trailing ? "" : "\\");
+                        set_text(GetDlgItem(g_app.panes[4], IDC_E_FOLDER), saver);
                         refresh_esv_list();
                     }
                     return 0;
                 }
+                case IDC_E_REFRESH:
+                    refresh_esv_list();
+                    return 0;
                 case IDC_E_LIST:
+                    if (code == LBN_SELCHANGE) esv_update_buttons();
+                    return 0;
+                case IDC_E_TO_SAV:
+                    start_esv_extract(hwnd);
+                    return 0;
+                case IDC_E_TO_ESV:
+                    start_esv_build(hwnd);
                     return 0;
                 case IDC_I_IMPORT: {
                     char path[1024];
@@ -3094,6 +3957,9 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_APP_SCAN_DONE:
             apply_scan_done((DssccSdScanResult *)lp);
             return 0;
+        case WM_APP_ESV_DONE:
+            apply_esv_done((EsvDone *)lp);
+            return 0;
         case WM_APP_PROMPT: {
             char text[1024];
             snprintf(text, sizeof(text),
@@ -3192,7 +4058,7 @@ static int gui_main(HINSTANCE instance, HINSTANCE prev, LPSTR cmd, int show) {
     wc.lpfnWndProc = main_proc;
     wc.hInstance = instance;
     wc.lpszClassName = L"DssccMainWindow";
-    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hCursor = LoadCursorW(NULL, MAKEINTRESOURCEW(32512)); /* IDC_ARROW */
     wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
     if (!RegisterClassW(&wc)) return 1;
 

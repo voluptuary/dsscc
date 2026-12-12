@@ -17,6 +17,7 @@
 #include <unistd.h>
 #endif
 
+#include "dsscc/goomba.h"
 #include "dsscc/local_pack.h"
 #include "dsscc/providers.h"
 #include "dsscc/sd_scan.h"
@@ -615,6 +616,537 @@ static void test_sd_scan_mock_run(void) {
     free(dir);
 }
 
+/* ------------------------------------------------------------------ */
+/* Goomba converter (translated from the Python test cases)            */
+/* ------------------------------------------------------------------ */
+
+static int write_binary_file(const char *path, const uint8_t *data, size_t len) {
+    mkdirs_for_file(path);
+    FILE *file = fopen(path, "wb");
+    if (!file) return -1;
+    int ok = fwrite(data, 1, len, file) == len;
+    if (fclose(file) != 0) ok = 0;
+    return ok ? 0 : -1;
+}
+
+static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+static uint32_t rd32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static void wr16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void wr32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+
+static int config_misc_byte(const uint8_t *archive, size_t len) {
+    size_t offset = 4;
+    while (offset + 4 <= len) {
+        uint16_t record_size = rd16(archive + offset);
+        uint16_t record_type = rd16(archive + offset + 2);
+        if (record_size == 0) break;
+        if (record_type == 2) return archive[offset + 6];
+        offset += record_size;
+    }
+    return -1;
+}
+
+static int config_offset_of(const uint8_t *archive, size_t len) {
+    size_t offset = 4;
+    while (offset + 4 <= len) {
+        uint16_t record_size = rd16(archive + offset);
+        uint16_t record_type = rd16(archive + offset + 2);
+        if (record_size == 0) break;
+        if (record_type == 2) return (int)offset;
+        offset += record_size;
+    }
+    return -1;
+}
+
+static void test_goomba_lzo(void) {
+    char err[256];
+    /* Literal round trips across extension boundaries (Python sizes). */
+    const size_t sizes[] = {4, 238, 239, 273, 274, 528, 8192};
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+        size_t n = sizes[s];
+        uint8_t *data = malloc(n);
+        for (size_t i = 0; i < n; i++) data[i] = (uint8_t)((i * 17) & 0xFF);
+        uint8_t *encoded = NULL, *decoded = NULL;
+        size_t encoded_len = 0, decoded_len = 0;
+        CHECK(dsscc_lzo1x_literal_compress(data, n, &encoded, &encoded_len, err, sizeof(err)) == 0);
+        CHECK(dsscc_lzo1x_decompress(encoded, encoded_len, DSSCC_MAX_SAVE_SIZE,
+                                     &decoded, &decoded_len, err, sizeof(err)) == 0);
+        CHECK(decoded_len == n && memcmp(decoded, data, n) == 0);
+        free(data); free(encoded); free(decoded);
+    }
+    /* Short-distance match streams from the Python suite. */
+    {
+        const uint8_t m2[] = {0x15, 'A', 'B', 'C', 'D', 0x4c, 0x00, 0x11, 0x00, 0x00};
+        const uint8_t m3[] = {0x15, 'A', 'B', 'C', 'D', 0x21, 0x0c, 0x00, 0x11, 0x00, 0x00};
+        uint8_t *decoded = NULL;
+        size_t decoded_len = 0;
+        CHECK(dsscc_lzo1x_decompress(m2, sizeof(m2), DSSCC_MAX_SAVE_SIZE,
+                                     &decoded, &decoded_len, err, sizeof(err)) == 0);
+        CHECK(decoded_len == 7 && memcmp(decoded, "ABCDABC", 7) == 0);
+        free(decoded);
+        decoded = NULL;
+        CHECK(dsscc_lzo1x_decompress(m3, sizeof(m3), DSSCC_MAX_SAVE_SIZE,
+                                     &decoded, &decoded_len, err, sizeof(err)) == 0);
+        CHECK(decoded_len == 7 && memcmp(decoded, "ABCDABC", 7) == 0);
+        free(decoded);
+    }
+    /* Compressor round trip on repetitive data. */
+    {
+        const char *text = "ABCDXYZABCDXYZ";
+        uint8_t *encoded = NULL, *decoded = NULL;
+        size_t encoded_len = 0, decoded_len = 0;
+        CHECK(dsscc_lzo1x_compress((const uint8_t *)text, strlen(text),
+                                   &encoded, &encoded_len, err, sizeof(err)) == 0);
+        CHECK(dsscc_lzo1x_decompress(encoded, encoded_len, DSSCC_MAX_SAVE_SIZE,
+                                     &decoded, &decoded_len, err, sizeof(err)) == 0);
+        CHECK(decoded_len == strlen(text) && memcmp(decoded, text, decoded_len) == 0);
+        free(encoded); free(decoded);
+    }
+    /* Oversized output rejected. */
+    {
+        uint8_t *encoded = NULL, *decoded = NULL;
+        size_t encoded_len = 0, decoded_len = 0;
+        uint8_t *big = malloc(512);
+        memset(big, 'x', 512);
+        CHECK(dsscc_lzo1x_literal_compress(big, 512, &encoded, &encoded_len, err, sizeof(err)) == 0);
+        CHECK(dsscc_lzo1x_decompress(encoded, encoded_len, 256,
+                                     &decoded, &decoded_len, err, sizeof(err)) != 0);
+        free(big); free(encoded); free(decoded);
+    }
+}
+
+static void test_goomba_archive(void) {
+    char err[256];
+    /* Round trip multiple saves. */
+    DssccGoombaSave saves[2];
+    memset(saves, 0, sizeof(saves));
+    saves[0].title = "TETRIS DX";
+    saves[0].len = 1024;
+    saves[0].data = malloc(saves[0].len);
+    for (size_t i = 0; i < saves[0].len; i++) saves[0].data[i] = (uint8_t)(i & 0xFF);
+    saves[0].checksum = 0x12345678;
+    saves[1].title = "POKEMON CRYSTAL";
+    saves[1].len = 8192;
+    saves[1].data = malloc(saves[1].len);
+    memset(saves[1].data, 0xA5, saves[1].len);
+    saves[1].checksum = 0x87654321;
+
+    uint8_t *archive = NULL;
+    size_t archive_len = 0;
+    CHECK(dsscc_build_goomba_archive(saves, 2, DSSCC_GB_MODE_GB, &archive, &archive_len,
+                                     err, sizeof(err)) == 0);
+    CHECK(archive_len == 0x10000);
+    DssccGoombaSaves extracted = {0};
+    CHECK(dsscc_extract_goomba_saves(archive, archive_len, &extracted, err, sizeof(err)) == 0);
+    CHECK(extracted.len == 2);
+    if (extracted.len == 2) {
+        CHECK_STR(extracted.items[0].title, "TETRIS DX");
+        CHECK(extracted.items[0].len == saves[0].len &&
+              memcmp(extracted.items[0].data, saves[0].data, saves[0].len) == 0);
+        CHECK_STR(extracted.items[1].title, "POKEMON CRYSTAL");
+        CHECK(extracted.items[1].checksum == 0x87654321);
+    }
+    dsscc_goomba_saves_free(&extracted);
+    free(archive);
+
+    /* Repetitive saves compress enough for one archive. */
+    {
+        DssccGoombaSave many[8];
+        memset(many, 0, sizeof(many));
+        for (int i = 0; i < 8; i++) {
+            char title[32];
+            snprintf(title, sizeof(title), "GAME %d", i);
+            many[i].title = strdup(title);
+            many[i].len = 8192;
+            many[i].data = malloc(8192);
+            memset(many[i].data, 0xFF, 8192);
+            many[i].checksum = (uint32_t)i;
+        }
+        uint8_t *arch2 = NULL;
+        size_t arch2_len = 0;
+        CHECK(dsscc_build_goomba_archive(many, 8, 0, &arch2, &arch2_len, err, sizeof(err)) == 0);
+        DssccGoombaSaves ex2 = {0};
+        CHECK(dsscc_extract_goomba_saves(arch2, arch2_len, &ex2, err, sizeof(err)) == 0);
+        CHECK(ex2.len == 8);
+        dsscc_goomba_saves_free(&ex2);
+        free(arch2);
+        for (int i = 0; i < 8; i++) { free(many[i].title); free(many[i].data); }
+    }
+
+    /* Merge: replace + preserve savestate record. */
+    {
+        DssccGoombaSave existing_saves[2];
+        memset(existing_saves, 0, sizeof(existing_saves));
+        existing_saves[0].title = "GAME ONE";
+        existing_saves[0].len = 8192;
+        existing_saves[0].data = malloc(8192);
+        memset(existing_saves[0].data, 0x11, 8192);
+        existing_saves[0].checksum = 1;
+        existing_saves[1].title = "GAME TWO";
+        existing_saves[1].len = 8192;
+        existing_saves[1].data = malloc(8192);
+        memset(existing_saves[1].data, 0x22, 8192);
+        existing_saves[1].checksum = 2;
+        uint8_t *arch = NULL;
+        size_t arch_len = 0;
+        CHECK(dsscc_build_goomba_archive(existing_saves, 2, 0, &arch, &arch_len,
+                                         err, sizeof(err)) == 0);
+        uint16_t first_size = rd16(arch + 4);
+        uint8_t savestate[52];
+        memset(savestate, 0, sizeof(savestate));
+        wr16(savestate, 52);
+        wr16(savestate + 2, 0);
+        wr32(savestate + 4, 4);
+        wr32(savestate + 8, 0);
+        wr32(savestate + 12, 0xDEADBEEFu);
+        memcpy(savestate + 16, "GAME ONE", 8);
+        size_t insert_at = 4 + first_size;
+        uint8_t *with_state = malloc(0x10000);
+        memcpy(with_state, arch, insert_at);
+        memcpy(with_state + insert_at, savestate, sizeof(savestate));
+        memcpy(with_state + insert_at + sizeof(savestate), arch + insert_at,
+               0x10000 - insert_at - sizeof(savestate));
+        free(arch);
+
+        DssccGoombaSave incoming[2];
+        memset(incoming, 0, sizeof(incoming));
+        incoming[0].title = "GAME ONE";
+        incoming[0].len = 8192;
+        incoming[0].data = malloc(8192);
+        memset(incoming[0].data, 0x33, 8192);
+        incoming[0].checksum = 1;
+        incoming[1].title = "GAME THREE";
+        incoming[1].len = 8192;
+        incoming[1].data = malloc(8192);
+        memset(incoming[1].data, 0x44, 8192);
+        incoming[1].checksum = 3;
+
+        uint8_t *merged = NULL;
+        size_t merged_len = 0;
+        CHECK(dsscc_merge_goomba_archive(with_state, 0x10000, incoming, 2, -1,
+                                         &merged, &merged_len, err, sizeof(err)) == 0);
+        int found_state = 0;
+        if (merged_len >= sizeof(savestate)) {
+            for (size_t i = 0; i + sizeof(savestate) <= merged_len; i++) {
+                if (memcmp(merged + i, savestate, sizeof(savestate)) == 0) { found_state = 1; break; }
+            }
+        }
+        CHECK(found_state == 1);
+        DssccGoombaSaves ex3 = {0};
+        CHECK(dsscc_extract_goomba_saves(merged, merged_len, &ex3, err, sizeof(err)) == 0);
+        CHECK(ex3.len == 3);
+        for (size_t i = 0; i < ex3.len; i++) {
+            if (ex3.items[i].checksum == 1) {
+                CHECK(ex3.items[i].len == 8192 && ex3.items[i].data[0] == 0x33);
+            } else if (ex3.items[i].checksum == 2) {
+                CHECK(ex3.items[i].data[0] == 0x22);
+            } else if (ex3.items[i].checksum == 3) {
+                CHECK(ex3.items[i].data[0] == 0x44);
+            }
+        }
+        dsscc_goomba_saves_free(&ex3);
+        free(merged);
+        free(with_state);
+        for (int i = 0; i < 2; i++) { free(existing_saves[i].data); free(incoming[i].data); }
+    }
+
+    /* Config mode bits + merge preservation. */
+    {
+        DssccGoombaSave save;
+        memset(&save, 0, sizeof(save));
+        save.title = "GAME";
+        save.len = 8192;
+        save.data = malloc(8192);
+        memset(save.data, 0x11, 8192);
+        save.checksum = 1;
+        uint8_t *arch = NULL;
+        size_t arch_len = 0;
+        CHECK(dsscc_build_goomba_archive(&save, 1, DSSCC_GB_MODE_GBC_SGB, &arch, &arch_len,
+                                         err, sizeof(err)) == 0);
+        CHECK((config_misc_byte(arch, arch_len) & DSSCC_CONFIG_GB_MODE_MASK) ==
+              (DSSCC_GB_MODE_GBC_SGB << 2));
+        uint8_t *merged = NULL;
+        size_t merged_len = 0;
+        CHECK(dsscc_merge_goomba_archive(arch, arch_len, &save, 1, -1,
+                                         &merged, &merged_len, err, sizeof(err)) == 0);
+        CHECK((config_misc_byte(merged, merged_len) & DSSCC_CONFIG_GB_MODE_MASK) ==
+              (DSSCC_GB_MODE_GBC_SGB << 2));
+        free(merged);
+        int coff = config_offset_of(arch, arch_len);
+        CHECK(coff > 0);
+        arch[coff + 6] |= 0xA3;
+        merged = NULL;
+        CHECK(dsscc_merge_goomba_archive(arch, arch_len, &save, 1, 0,
+                                         &merged, &merged_len, err, sizeof(err)) == 0);
+        CHECK(config_misc_byte(merged, merged_len) == 0xA3);
+        free(merged);
+        free(arch);
+        free(save.data);
+    }
+
+    /* Active (unflushed) SRAM overlay. */
+    {
+        DssccGoombaSave save;
+        memset(&save, 0, sizeof(save));
+        save.title = "TETRIS DX";
+        save.len = 8192;
+        save.data = malloc(8192);
+        memset(save.data, 0x11, 8192);
+        save.checksum = 0x12345678;
+        uint8_t *arch = NULL;
+        size_t arch_len = 0;
+        CHECK(dsscc_build_goomba_archive(&save, 1, 0, &arch, &arch_len, err, sizeof(err)) == 0);
+        memset(arch + 0xE000, 0x42, 8192);
+        int coff = config_offset_of(arch, arch_len);
+        CHECK(coff > 0);
+        wr32(arch + coff + 8, save.checksum);
+        DssccGoombaSaves ex = {0};
+        CHECK(dsscc_extract_goomba_saves(arch, arch_len, &ex, err, sizeof(err)) == 0);
+        CHECK(ex.len == 1 && ex.items[0].data[0] == 0x42);
+        dsscc_goomba_saves_free(&ex);
+        ex = (DssccGoombaSaves){0};
+        CHECK(dsscc_extract_goomba_saves(arch, 0xE200, &ex, err, sizeof(err)) == 0);
+        CHECK(ex.len == 1 && ex.items[0].data[0] == 0x11);
+        dsscc_goomba_saves_free(&ex);
+        free(arch);
+        free(save.data);
+    }
+
+    /* Active overlay must not apply to saves larger than the 8 KiB window. */
+    {
+        DssccGoombaSave save;
+        memset(&save, 0, sizeof(save));
+        save.title = "BIG GAME";
+        save.len = 0x8000;
+        save.data = malloc(save.len);
+        memset(save.data, 0x77, save.len);
+        save.checksum = 0x99;
+        uint8_t *arch = NULL;
+        size_t arch_len = 0;
+        CHECK(dsscc_build_goomba_archive(&save, 1, 0, &arch, &arch_len,
+                                         err, sizeof(err)) == 0);
+        memset(arch + 0xE000, 0x42, 0x2000);
+        int coff = config_offset_of(arch, arch_len);
+        CHECK(coff > 0);
+        wr32(arch + coff + 8, save.checksum);
+        DssccGoombaSaves ex = {0};
+        CHECK(dsscc_extract_goomba_saves(arch, arch_len, &ex, err, sizeof(err)) == 0);
+        CHECK(ex.len == 1 && ex.items[0].len == 0x8000 && ex.items[0].data[0] == 0x77 &&
+              ex.items[0].data[0x7FFF] == 0x77);
+        dsscc_goomba_saves_free(&ex);
+        free(arch);
+        free(save.data);
+    }
+
+    /* A later config record with a zero active checksum clears the overlay. */
+    {
+        DssccGoombaSave save;
+        memset(&save, 0, sizeof(save));
+        save.title = "TETRIS DX";
+        save.len = 8192;
+        save.data = malloc(save.len);
+        memset(save.data, 0x11, save.len);
+        save.checksum = 0x12345678;
+        uint8_t *arch = NULL;
+        size_t arch_len = 0;
+        CHECK(dsscc_build_goomba_archive(&save, 1, 0, &arch, &arch_len,
+                                         err, sizeof(err)) == 0);
+        memset(arch + 0xE000, 0x42, 8192);
+        int coff = config_offset_of(arch, arch_len);
+        CHECK(coff > 0);
+        wr32(arch + coff + 8, save.checksum);
+        /* Insert a second config record (48 bytes, active = 0) after the first. */
+        size_t insert_at = (size_t)coff + 48;
+        memmove(arch + insert_at + 48, arch + insert_at, 0x10000 - insert_at - 48);
+        uint8_t *second = arch + insert_at;
+        memset(second, 0, 48);
+        wr16(second, 48);
+        wr16(second + 2, 2);
+        DssccGoombaSaves ex = {0};
+        CHECK(dsscc_extract_goomba_saves(arch, arch_len, &ex, err, sizeof(err)) == 0);
+        CHECK(ex.len == 1 && ex.items[0].data[0] == 0x11);
+        dsscc_goomba_saves_free(&ex);
+        free(arch);
+        free(save.data);
+    }
+
+    /* Record titles replace each non-ASCII codepoint with one '?'. */
+    {
+        DssccGoombaSave save;
+        memset(&save, 0, sizeof(save));
+        save.title = "CAF\xC3\x89X"; /* CAF + É (2-byte UTF-8) + X */
+        save.len = 64;
+        save.data = malloc(save.len);
+        memset(save.data, 0x5A, save.len);
+        save.checksum = 7;
+        uint8_t *arch = NULL;
+        size_t arch_len = 0;
+        CHECK(dsscc_build_goomba_archive(&save, 1, 0, &arch, &arch_len,
+                                         err, sizeof(err)) == 0);
+        const uint8_t *record_title = arch + 4 + 16;
+        CHECK(memcmp(record_title, "CAF?X", 5) == 0 && record_title[5] == 0);
+        free(arch);
+        /* 14 ASCII + É + Z truncates to 14 chars plus '?'. */
+        save.title = "12345678901234\xC3\x89Z";
+        arch = NULL;
+        CHECK(dsscc_build_goomba_archive(&save, 1, 0, &arch, &arch_len,
+                                         err, sizeof(err)) == 0);
+        record_title = arch + 4 + 16;
+        CHECK(memcmp(record_title, "12345678901234?", 15) == 0 && record_title[15] == 0);
+        free(arch);
+        free(save.data);
+    }
+
+    /* Reject non-Goomba data. */
+    {
+        DssccGoombaSaves ex = {0};
+        CHECK(dsscc_extract_goomba_saves((const uint8_t *)"not an ESV archive", 18,
+                                         &ex, err, sizeof(err)) != 0);
+    }
+    free(saves[0].data);
+    free(saves[1].data);
+}
+
+static void test_goomba_rom_matching(void) {
+    char *dir = make_temp_dir();
+    CHECK(dir != NULL);
+    char err[256];
+    /* Tetris DX header-title matching. */
+    {
+        char *rom_path = join_test(dir, "roms/Tetris DX (USA).gbc");
+        uint8_t rom[0x8000];
+        memset(rom, 0, sizeof(rom));
+        memcpy(rom + 0x134, "TETRIS DX", 9);
+        CHECK(write_binary_file(rom_path, rom, sizeof(rom)) == 0);
+        DssccGbRomIndex index;
+        memset(&index, 0, sizeof(index));
+        CHECK(dsscc_scan_gb_rom_index(dir, NULL, NULL, &index, err, sizeof(err)) == 0);
+        const DssccGbRomInfo *info = NULL;
+        CHECK(dsscc_match_save_to_rom_info(&index, "Tetris DX.sav", &info, err, sizeof(err)) == 0);
+        CHECK(info && strcmp(info->title, "TETRIS DX") == 0);
+        uint32_t expected = 0;
+        CHECK(dsscc_rom_checksum(rom, sizeof(rom), &expected, err, sizeof(err)) == 0);
+        CHECK(info && info->checksum == expected);
+        dsscc_gb_rom_index_free(&index);
+        free(rom_path);
+    }
+    /* MBC3 RTC trailer stripping. */
+    {
+        char *rom_path = join_test(dir, "PM_CRYSTAL.gbc");
+        uint8_t rom[0x8000];
+        memset(rom, 0, sizeof(rom));
+        memcpy(rom + 0x134, "PM_CRYSTAL", 10);
+        rom[0x147] = 0x10;
+        rom[0x149] = 0x03;
+        CHECK(write_binary_file(rom_path, rom, sizeof(rom)) == 0);
+        char *save_path = join_test(dir, "PM_CRYSTAL.sav");
+        uint8_t *save_data = malloc(0x8000 + 48);
+        memset(save_data, 0x5A, 0x8000);
+        for (int i = 0; i < 20; i++) save_data[0x8000 + i] = (uint8_t)i;
+        memcpy(save_data + 0x8000 + 20, save_data + 0x8000, 20);
+        memset(save_data + 0x8000 + 40, 0, 8);
+        CHECK(write_binary_file(save_path, save_data, 0x8000 + 48) == 0);
+        DssccGbRomIndex index;
+        memset(&index, 0, sizeof(index));
+        CHECK(dsscc_scan_gb_rom_index(dir, NULL, NULL, &index, err, sizeof(err)) == 0);
+        const DssccGbRomInfo *info = NULL;
+        CHECK(dsscc_match_save_to_rom_info(&index, save_path, &info, err, sizeof(err)) == 0);
+        uint8_t *converted = NULL;
+        size_t converted_len = 0;
+        int stripped = 0;
+        CHECK(dsscc_strip_mbc3_rtc_trailer(save_data, 0x8000 + 48, info,
+                                           &converted, &converted_len, &stripped) == 0);
+        CHECK(stripped == 1 && converted_len == 0x8000 && converted[0] == 0x5A);
+        /* Non-RTC mapper leaves data untouched. */
+        DssccGbRomInfo fake = {0};
+        fake.title = "TEST GAME";
+        fake.mapper_type = 0x03;
+        fake.ram_size = 0x8000;
+        fake.has_ram_size = 1;
+        uint8_t *converted2 = NULL;
+        size_t converted2_len = 0;
+        int stripped2 = 0;
+        CHECK(dsscc_strip_mbc3_rtc_trailer(save_data, 0x8000 + 48, &fake,
+                                           &converted2, &converted2_len, &stripped2) == 0);
+        CHECK(stripped2 == 0 && converted2_len == 0x8000 + 48);
+        free(converted);
+        free(converted2);
+        free(save_data);
+        dsscc_gb_rom_index_free(&index);
+        free(rom_path);
+        free(save_path);
+    }
+    /* 16-character GB titles and 11-character GBC titles. */
+    {
+        char *rom_path = join_test(dir, "1234567890123456.gb");
+        uint8_t rom[0x8000];
+        memset(rom, 0, sizeof(rom));
+        memcpy(rom + 0x134, "123456789012345", 15);
+        CHECK(write_binary_file(rom_path, rom, sizeof(rom)) == 0);
+        DssccGbRomIndex index;
+        memset(&index, 0, sizeof(index));
+        CHECK(dsscc_scan_gb_rom_index(dir, NULL, NULL, &index, err, sizeof(err)) == 0);
+        const DssccGbRomInfo *info = NULL;
+        CHECK(dsscc_match_save_to_rom_info(&index, "1234567890123456.sav", &info, err, sizeof(err)) == 0);
+        CHECK(info && strcmp(info->title, "123456789012345") == 0);
+        dsscc_gb_rom_index_free(&index);
+        free(rom_path);
+    }
+    {
+        char *rom_path = join_test(dir, "pokemon-crystal.gbc");
+        uint8_t rom[0x8000];
+        memset(rom, 0, sizeof(rom));
+        memcpy(rom + 0x134, "POKEMONCRYSTAL!", 15);
+        rom[0x143] = 0x80;
+        CHECK(write_binary_file(rom_path, rom, sizeof(rom)) == 0);
+        DssccGbRomIndex index;
+        memset(&index, 0, sizeof(index));
+        CHECK(dsscc_scan_gb_rom_index(dir, NULL, NULL, &index, err, sizeof(err)) == 0);
+        const DssccGbRomInfo *info = NULL;
+        CHECK(dsscc_match_save_to_rom_info(&index, "POKEMONCRYS.sav", &info, err, sizeof(err)) == 0);
+        CHECK(info && strcmp(info->title, "POKEMONCRYS") == 0);
+        dsscc_gb_rom_index_free(&index);
+        free(rom_path);
+    }
+    /* Ambiguous titles rejected. */
+    {
+        char *dir2 = make_temp_dir();
+        CHECK(dir2 != NULL);
+        const char *names[] = {"one.gb", "two.gbc"};
+        for (int i = 0; i < 2; i++) {
+            char *rom_path = join_test(dir2, names[i]);
+            uint8_t rom[0x8000];
+            memset(rom, 0, sizeof(rom));
+            memcpy(rom + 0x134, "SHARED GAME", 11);
+            rom[0x100] = (uint8_t)(i + 1);
+            CHECK(write_binary_file(rom_path, rom, sizeof(rom)) == 0);
+            free(rom_path);
+        }
+        DssccGbRomIndex index;
+        memset(&index, 0, sizeof(index));
+        CHECK(dsscc_scan_gb_rom_index(dir2, NULL, NULL, &index, err, sizeof(err)) == 0);
+        const DssccGbRomInfo *info = NULL;
+        CHECK(dsscc_match_save_to_rom_info(&index, "SHARED GAME.sav", &info, err, sizeof(err)) != 0);
+        CHECK(strstr(err, "different checksum") != NULL);
+        dsscc_gb_rom_index_free(&index);
+        free(dir2);
+    }
+    /* save_filename sanitization. */
+    {
+        char *name = dsscc_save_filename("A/B:C");
+        CHECK_STR(name, "A_B_C.sav");
+        free(name);
+        name = dsscc_save_filename("");
+        CHECK_STR(name, "Game Boy Save.sav");
+        free(name);
+    }
+    free(dir);
+}
+
 int main(void) {
     test_systems_table();
     test_libretro_index_and_find();
@@ -625,6 +1157,9 @@ int main(void) {
     test_igdb_cover_first_and_401_retry();
     test_local_pack_search();
     test_sd_scan_mock_run();
+    test_goomba_lzo();
+    test_goomba_archive();
+    test_goomba_rom_matching();
     if (failures) {
         fprintf(stderr, "%d of %d checks FAILED\n", failures, checks);
         return 1;

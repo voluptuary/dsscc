@@ -10,6 +10,7 @@ endif()
 
 add_library(dsscc_core STATIC
   src/fs_walk.c
+  src/goomba.c
   src/matching.c
   src/bmp.c
   src/json.c
