@@ -616,9 +616,10 @@ static DssccJson *crop_node_from_text(const char *crop_json) {
     return dsscc_json_new(DSSCC_JSON_NULL);
 }
 
-static void save_settings(void) {
+/* Returns 0 on success, -1 when the settings file could not be written. */
+static int save_settings(void) {
     DssccJson *root = g_app.settings_root;
-    if (!root) return;
+    if (!root) return -1;
     dsscc_json_object_set(root, "local_pack", dsscc_json_new_string(g_app.local_pack_path ? g_app.local_pack_path : ""));
     HWND prio = GetDlgItem(g_app.panes[6], IDC_SET_LOCAL_PRIORITY);
     int prio_on = prio && SendMessageW(prio, BM_GETCHECK, 0, 0) == BST_CHECKED;
@@ -669,11 +670,14 @@ static void save_settings(void) {
         dsscc_json_object_set(root, "exceptions", exceptions);
     }
     char *text = dsscc_json_stringify(root);
+    int result = -1;
     if (text) {
-        write_bytes_atomic_file(g_app.config_path, (const uint8_t *)text, strlen(text));
+        result = write_bytes_atomic_file(g_app.config_path,
+                                         (const uint8_t *)text, strlen(text));
         free(text);
     }
     providers_sync_credentials();
+    return result;
 }
 
 /* ------------------------------------------------------------------ */
@@ -3948,11 +3952,19 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     set_text(g_app.status, status);
                     return 0;
                 }
-                case IDC_SET_SAVE:
+                case IDC_SET_SAVE: {
                     read_settings_controls();
-                    save_settings();
-                    set_text(g_app.status, "Saved.");
+                    if (save_settings() != 0) {
+                        char status[1200];
+                        snprintf(status, sizeof(status),
+                                 "Could not save settings: %s",
+                                 g_app.config_path ? g_app.config_path : "?");
+                        set_text(g_app.status, status);
+                    } else {
+                        set_text(g_app.status, "Saved.");
+                    }
                     return 0;
+                }
                 case IDC_SET_TEST_TGDB:
                 case IDC_SET_TEST_SS:
                 case IDC_SET_TEST_IGDB: {
@@ -4009,6 +4021,13 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetEvent(g_app.prompt_event);
             return 0;
         }
+        case WM_CLOSE:
+            /* Stop background workers promptly so they do not keep
+             * downloading/building (and posting to a destroyed window)
+             * after the user closes the app. */
+            g_app.build_cancel = 1;
+            g_app.scan_cancel_flag = 1;
+            return DefWindowProcW(hwnd, msg, wp, lp);
         case WM_DESTROY:
             save_settings();
             PostQuitMessage(0);
