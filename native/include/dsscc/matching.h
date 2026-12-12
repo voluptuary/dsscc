@@ -32,6 +32,10 @@ void dsscc_content_tokens(const char *value, DssccStrSet *out);
 void dsscc_region_tokens(const char *value, DssccStrSet *out);
 /* Region buckets used by the app: "USA", "Europe", "Japan", "Other". */
 void dsscc_title_regions(const char *title, DssccStrSet *out);
+/* Regions only when a parenthetical region tag is present (else empty). */
+void dsscc_explicit_title_regions(const char *title, DssccStrSet *out);
+/* Filename with a supported extension stripped (malloc'd). */
+char *dsscc_title_filename(const char *value);
 
 int dsscc_title_search_compatible(const char *query, const char *candidate);
 double dsscc_title_match_score(const char *query, const char *candidate);

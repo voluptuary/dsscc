@@ -491,6 +491,7 @@ char *dsscc_strip_nointro_tags(const char *title, int preserve_regions) {
 /* Title filename / clean_title                                        */
 /* ------------------------------------------------------------------ */
 
+char *dsscc_title_filename(const char *value);
 static char *title_filename_str(const char *value) {
     const char *name = value ? value : "";
     for (const char *p = name; *p; p++) {
@@ -884,6 +885,41 @@ void dsscc_title_regions(const char *title, DssccStrSet *out) {
     dsscc_strset_free(&tokens);
     dsscc_strset_free(&tagged);
     if (out->len == 0) dsscc_strset_add(out, "Other");
+}
+
+void dsscc_explicit_title_regions(const char *title, DssccStrSet *out) {
+    /* Mirrors the Python gate: a region word immediately after '(' inside a
+     * parenthetical tag. */
+    static const char *const markers[] = {
+        "usa", "us", "europe", "eu", "japan", "jp", "world", "australia",
+        "asia", "brazil", "canada", "china", "korea", "taiwan", "france",
+        "germany", "italy", "spain",
+    };
+    const char *value = title ? title : "";
+    int found = 0;
+    for (const char *p = value; *p && !found; p++) {
+        if (*p != '(') continue;
+        const char *q = p + 1;
+        for (size_t i = 0; i < sizeof(markers) / sizeof(markers[0]); i++) {
+            size_t wl = strlen(markers[i]);
+            int match = 1;
+            for (size_t k = 0; k < wl; k++) {
+                if (tolower((unsigned char)q[k]) != markers[i][k]) { match = 0; break; }
+            }
+            if (match) {
+                unsigned char after = (unsigned char)q[wl];
+                if (!((after >= 'a' && after <= 'z') || (after >= '0' && after <= '9'))) {
+                    found = 1;
+                    break;
+                }
+            }
+        }
+    }
+    if (found) dsscc_title_regions(title, out);
+}
+
+char *dsscc_title_filename(const char *value) {
+    return title_filename_str(value ? value : "");
 }
 
 /* ------------------------------------------------------------------ */
