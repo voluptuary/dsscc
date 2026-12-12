@@ -54,6 +54,7 @@ typedef struct {
     char *provider;
     char *label;
     char *system; /* borrowed from caller-owned string table duplicates */
+    char *source_path; /* owned, Local Pack only (else NULL) */
     uint8_t *image_data;
     size_t image_len;
 } DssccProviderResult;
@@ -65,6 +66,10 @@ typedef struct {
 } DssccProviderResults;
 
 void dsscc_provider_results_free(DssccProviderResults *results);
+/* Appends a result taking ownership of image_data. 0 on success. */
+int dsscc_results_push(DssccProviderResults *out, const char *provider,
+                       const char *label, const char *system,
+                       uint8_t *image_data, size_t image_len);
 
 /* ------------------------------------------------------------------ */
 /* Systems table                                                       */
@@ -80,6 +85,13 @@ const DssccSystemInfo *dsscc_systems(size_t *count_out);
 const DssccSystemInfo *dsscc_system_by_name(const char *name);
 const char *dsscc_system_for_extension(const char *extension); /* borrowed or NULL */
 const char *dsscc_libretro_repo(const char *system);           /* borrowed */
+
+/* Platform-name alias tables. kind: 0=TheGamesDB, 1=ScreenScraper, 2=IGDB.
+ * Returns a borrowed static array (count via out param) or NULL. */
+const char *const *dsscc_platform_aliases(int kind, const char *system, size_t *count_out);
+
+/* Structural image validity check used when no transport validator is set. */
+int dsscc_image_bytes_valid_core(const uint8_t *data, size_t len);
 
 /* ------------------------------------------------------------------ */
 /* Provider context (caches)                                           */
@@ -104,6 +116,10 @@ typedef struct DssccProviders {
     DssccCredentials credentials;
     DssccRegionFilter regions;
     char *cache_dir; /* e.g. "<base>/DS Style Thumbnail Scraper Cache" */
+    /* Borrowed GBA library titles/codes for Libretro alias queries. */
+    const char *const *gba_titles;
+    const char *const *gba_codes;
+    size_t gba_library_len;
 
     /* Libretro negatives + single-entry caches. */
     char *libretro_fail_system;
@@ -174,6 +190,20 @@ int dsscc_search_screenscraper(DssccProviders *providers, const char *query,
 int dsscc_search_igdb(DssccProviders *providers, const char *query,
                       const char *system, int max_results,
                       DssccProviderResults *out);
+
+int dsscc_provider_is_configured(const DssccProviders *providers, const char *provider);
+/* Validated binary fetch (size cap + image validation) for raw artwork. */
+int dsscc_http_get_bytes(DssccProviders *providers, const char *url,
+                         uint8_t **out, size_t *out_len);
+int dsscc_search_libretro(DssccProviders *providers, const char *query,
+                          const char *system, const char *folder, int max_results,
+                          DssccProviderResults *out);
+/* Tries providers after after_provider (NULL/"Libretro" starts at TheGamesDB)
+ * in the fixed order Libretro -> TheGamesDB -> ScreenScraper -> IGDB. */
+int dsscc_search_fallback(DssccProviders *providers, const char *query,
+                          const char *system, const char *folder,
+                          const char *after_provider, const char *prior_errors,
+                          int max_results, DssccProviderResults *out);
 
 /* Hash searches: hashes from dsscc_compute_rom_hashes (crc/md5/sha1 hex).
  * Returns 0 when a result was found. */

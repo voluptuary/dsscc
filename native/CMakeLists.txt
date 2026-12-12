@@ -9,6 +9,7 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 add_library(dsscc_core STATIC
+  src/fs_walk.c
   src/matching.c
   src/bmp.c
   src/json.c
@@ -40,6 +41,10 @@ if(DSSCC_BUILD_TESTS)
   add_executable(dsscc_engine_test tests/test_engine.c)
   target_link_libraries(dsscc_engine_test PRIVATE dsscc_core)
   add_test(NAME engine COMMAND dsscc_engine_test)
+  if(MSVC)
+    target_compile_options(dsscc_core_test PRIVATE /utf-8)
+    target_compile_options(dsscc_engine_test PRIVATE /utf-8)
+  endif()
 endif()
 
 if(WIN32)

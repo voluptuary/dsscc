@@ -137,6 +137,12 @@ static int fetch_json(DssccProviders *providers, int is_post, const char *url,
     return 0;
 }
 
+static int core_image_magic_valid(const uint8_t *data, size_t len);
+
+int dsscc_image_bytes_valid_core(const uint8_t *data, size_t len) {
+    return core_image_magic_valid(data, len);
+}
+
 static int core_image_magic_valid(const uint8_t *data, size_t len) {
     if (!data || len < 12) return 0;
     /* PNG */
@@ -366,11 +372,12 @@ void dsscc_providers_free(DssccProviders *providers) {
     free(providers->cache_dir);
     free(providers->libretro_fail_system);
     free(providers->libretro_fail_folder);
+    free(providers->libretro_tree_repo);
     dsscc_json_free((DssccJson *)providers->libretro_tree_json);
     free(providers->entries_cache.key_system);
     free(providers->entries_cache.key_folder);
     dsscc_free_name_index(providers->entries_cache.entries, providers->entries_cache.count);
-    free(providers->entries_cache.names);
+    dsscc_free_string_list(providers->entries_cache.names, providers->entries_cache.count);
     free_platforms(providers->tgdb_platforms, providers->tgdb_platforms_len);
     for (size_t i = 0; i < providers->ss_systems_len; i++) {
         free(providers->ss_system_names ? providers->ss_system_names[i] : NULL);
@@ -388,6 +395,7 @@ void dsscc_provider_results_free(DssccProviderResults *results) {
         free(results->items[i].provider);
         free(results->items[i].label);
         free(results->items[i].system);
+        free(results->items[i].source_path);
         free(results->items[i].image_data);
     }
     free(results->items);
@@ -395,7 +403,7 @@ void dsscc_provider_results_free(DssccProviderResults *results) {
     results->len = results->cap = 0;
 }
 
-static int results_push(DssccProviderResults *out, const char *provider,
+int dsscc_results_push(DssccProviderResults *out, const char *provider,
                         const char *label, const char *system,
                         uint8_t *data, size_t len) {
     if (out->len == out->cap) {
@@ -409,6 +417,7 @@ static int results_push(DssccProviderResults *out, const char *provider,
     item->provider = xstrdup(provider);
     item->label = xstrdup(label);
     item->system = xstrdup(system);
+    item->source_path = NULL;
     item->image_data = data;
     item->image_len = len;
     return item->provider && item->label && item->system ? 0 : -1;
@@ -651,6 +660,10 @@ int dsscc_libretro_load_index(DssccProviders *providers, const char *system,
         }
         qsort(names, count, sizeof(char *), cmp_str);
         write_names_cache(cache_path, names, count);
+        if (have_cache) {
+            for (size_t i = 0; i < cached_count; i++) free(cached[i]);
+            free(cached);
+        }
         free(cache_path);
         *names_out = names;
         *count_out = count;
@@ -733,6 +746,8 @@ const char *dsscc_libretro_find_name(DssccProviders *providers, const char *quer
             free(ranked[i].folded);
         }
         free(ranked);
+        /* Strings transferred to sorted_names; free only the container. */
+        free(names);
         DssccNameEntry *entries = dsscc_precompute_name_index(name_ptrs, count);
         free(name_ptrs);
         if (!entries) {
@@ -1199,7 +1214,7 @@ static int tgdb_collect_images(DssccProviders *providers, const TgdbPayload *pay
         const char *base = strrchr(path, '/');
         sb_puts(&label, base ? base + 1 : path);
         if (label_suffix) sb_puts(&label, label_suffix);
-        results_push(out, "TheGamesDB", label.buf ? label.buf : game_title, system,
+        dsscc_results_push(out, "TheGamesDB", label.buf ? label.buf : game_title, system,
                      fetched.data, fetched.len);
         sb_free(&label);
         if ((int)out->len >= limit) break;
@@ -1726,7 +1741,7 @@ static int ss_collect_from_game(DssccProviders *providers, const DssccJson *game
             sb_puts(&label, " - ");
             sb_puts(&label, preferred[t]);
             if (label_suffix) sb_puts(&label, label_suffix);
-            results_push(out, "ScreenScraper", label.buf ? label.buf : title, system,
+            dsscc_results_push(out, "ScreenScraper", label.buf ? label.buf : title, system,
                          fetched.data, fetched.len);
             sb_free(&label);
             if ((int)out->len >= limit) return 0;
@@ -2160,7 +2175,7 @@ int dsscc_search_igdb(DssccProviders *providers, const char *query,
             sb_puts(&label, display_name);
             sb_puts(&label, " - ");
             sb_puts(&label, ids[k]);
-            results_push(out, "IGDB", label.buf ? label.buf : display_name, system,
+            dsscc_results_push(out, "IGDB", label.buf ? label.buf : display_name, system,
                          fetched.data, fetched.len);
             sb_free(&label);
             if ((int)out->len >= limit) break;
@@ -2175,5 +2190,475 @@ int dsscc_search_igdb(DssccProviders *providers, const char *query,
         set_error(providers, msg);
         return -1;
     }
+    return 0;
+}
+
+const char *const *dsscc_platform_aliases(int kind, const char *system, size_t *count_out) {
+    if (count_out) *count_out = 0;
+    if (!system) return NULL;
+    if (kind == 0) {
+        for (size_t i = 0; i < sizeof(TGDB_ALIASES) / sizeof(TGDB_ALIASES[0]); i++) {
+            if (strcmp(TGDB_ALIASES[i].system, system) == 0) {
+                if (count_out) *count_out = TGDB_ALIASES[i].count;
+                return TGDB_ALIASES[i].aliases;
+            }
+        }
+    } else if (kind == 1) {
+        for (size_t i = 0; i < sizeof(SS_ALIASES) / sizeof(SS_ALIASES[0]); i++) {
+            if (strcmp(SS_ALIASES[i].system, system) == 0) {
+                if (count_out) *count_out = SS_ALIASES[i].count;
+                return SS_ALIASES[i].aliases;
+            }
+        }
+    } else if (kind == 2) {
+        for (size_t i = 0; i < sizeof(IGDB_ALIASES) / sizeof(IGDB_ALIASES[0]); i++) {
+            if (strcmp(IGDB_ALIASES[i].system, system) == 0) {
+                if (count_out) *count_out = IGDB_ALIASES[i].count;
+                return IGDB_ALIASES[i].aliases;
+            }
+        }
+    }
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Libretro preview search + fallback chain                            */
+/* ------------------------------------------------------------------ */
+
+int dsscc_provider_is_configured(const DssccProviders *providers, const char *provider) {
+    if (!provider) return 0;
+    if (strcmp(provider, "Libretro") == 0 || strcmp(provider, "Local Pack") == 0) return 1;
+    if (strcmp(provider, "TheGamesDB") == 0) {
+        return providers->credentials.tgdb_key && providers->credentials.tgdb_key[0];
+    }
+    if (strcmp(provider, "ScreenScraper") == 0) {
+        return providers->credentials.ss_dev_id && providers->credentials.ss_dev_id[0] &&
+               providers->credentials.ss_dev_pass && providers->credentials.ss_dev_pass[0];
+    }
+    if (strcmp(provider, "IGDB") == 0) {
+        return providers->credentials.igdb_client_id && providers->credentials.igdb_client_id[0] &&
+               ((providers->credentials.igdb_secret && providers->credentials.igdb_secret[0]) ||
+                (providers->credentials.igdb_token && providers->credentials.igdb_token[0]));
+    }
+    return 0;
+}
+
+typedef struct {
+    const char *name;
+    double score;
+    int rank;
+    int priority;
+    char *folded;
+} ScoredName;
+
+static int cmp_scored_name(const void *a, const void *b) {
+    const ScoredName *sa = (const ScoredName *)a;
+    const ScoredName *sb = (const ScoredName *)b;
+    if (sa->rank != sb->rank) return sa->rank - sb->rank;
+    if (sa->score != sb->score) return sa->score > sb->score ? -1 : 1;
+    if (sa->priority != sb->priority) return sa->priority - sb->priority;
+    return strcmp(sa->folded, sb->folded);
+}
+
+static int region_allowed_cb(const DssccProviders *providers, const char *title) {
+    if (!providers->regions.region_allowed) return 1;
+    return providers->regions.region_allowed(providers->regions.ctx, title);
+}
+
+static int region_priority_cb(const DssccProviders *providers, const char *title) {
+    if (!providers->regions.region_priority) return 0;
+    return providers->regions.region_priority(providers->regions.ctx, title);
+}
+
+/* Alias query titles for GBA Libretro search (code-root relatives). */
+static const char **libretro_alias_queries(DssccProviders *providers, const char *query,
+                                           size_t *count_out) {
+    *count_out = 0;
+    const char **queries = malloc(4 * sizeof(char *));
+    size_t len = 0, cap = 4;
+    if (!queries) return NULL;
+    queries[len++] = query;
+    if (!providers->gba_titles || providers->gba_library_len == 0) {
+        *count_out = len;
+        return queries;
+    }
+    char *normalized_query = dsscc_normalize_for_match(query);
+    if (!normalized_query || !normalized_query[0]) {
+        free(normalized_query);
+        *count_out = len;
+        return queries;
+    }
+    /* Collect matched code roots. */
+    char **roots = NULL;
+    size_t roots_len = 0, roots_cap = 0;
+    for (size_t i = 0; i < providers->gba_library_len; i++) {
+        const char *code = providers->gba_codes ? providers->gba_codes[i] : NULL;
+        const char *title = providers->gba_titles[i];
+        if (!code || strlen(code) < 3 || !title) continue;
+        if (!dsscc_title_search_compatible(query, title)) continue;
+        char *norm_title = dsscc_normalize_for_match(title);
+        int substring = norm_title && normalized_query[0] &&
+                        (strstr(norm_title, normalized_query) ||
+                         strstr(normalized_query, norm_title));
+        int scored = dsscc_title_match_score(query, title) >= 2.2;
+        free(norm_title);
+        if (!scored && !substring) continue;
+        char root[4] = {code[0], code[1], code[2], '\0'};
+        int exists = 0;
+        for (size_t r = 0; r < roots_len; r++) if (strcmp(roots[r], root) == 0) exists = 1;
+        if (!exists) {
+            if (roots_len == roots_cap) {
+                size_t nc = roots_cap ? roots_cap * 2 : 8;
+                char **grown = realloc(roots, nc * sizeof(char *));
+                if (!grown) break;
+                roots = grown; roots_cap = nc;
+            }
+            roots[roots_len++] = xstrdup(root);
+        }
+    }
+    free(normalized_query);
+    if (roots_len == 0) {
+        free(roots);
+        *count_out = len;
+        return queries;
+    }
+    /* Sort library indices by (variant_rank, region_priority, title). */
+    typedef struct { size_t index; int rank; int priority; char *folded; } LibEntrySort;
+    LibEntrySort *order = calloc(providers->gba_library_len, sizeof(LibEntrySort));
+    size_t order_len = 0;
+    if (order) {
+        for (size_t i = 0; i < providers->gba_library_len; i++) {
+            order[order_len].index = i;
+            order[order_len].rank = dsscc_variant_rank(providers->gba_titles[i]);
+            order[order_len].priority = region_priority_cb(providers, providers->gba_titles[i]);
+            order[order_len].folded = ascii_casefold_dup(providers->gba_titles[i]);
+            order_len++;
+        }
+        /* Selection sort is O(n^2) but n is the GBA library (~4k) and this
+         * runs once per preview search; use qsort with a file-scope shim
+         * via a simple insertion sort on the decorated array. */
+        for (size_t i = 1; i < order_len; i++) {
+            LibEntrySort key = order[i];
+            size_t j = i;
+            while (j > 0) {
+                LibEntrySort *cur = &order[j - 1];
+                int cmp;
+                if (cur->rank != key.rank) cmp = cur->rank > key.rank ? 1 : -1;
+                else if (cur->priority != key.priority) cmp = cur->priority > key.priority ? 1 : -1;
+                else cmp = strcmp(cur->folded, key.folded);
+                if (cmp <= 0) break;
+                order[j] = order[j - 1];
+                j--;
+            }
+            order[j] = key;
+        }
+        for (size_t oi = 0; oi < order_len; oi++) {
+            size_t i = order[oi].index;
+            const char *code = providers->gba_codes ? providers->gba_codes[i] : NULL;
+            if (!code || strlen(code) < 3) continue;
+            char root[4] = {code[0], code[1], code[2], '\0'};
+            int matched = 0;
+            for (size_t r = 0; r < roots_len; r++) if (strcmp(roots[r], root) == 0) matched = 1;
+            if (!matched) continue;
+            if (!region_allowed_cb(providers, providers->gba_titles[i])) continue;
+            if (len == cap) {
+                size_t nc = cap * 2;
+                const char **grown = realloc(queries, nc * sizeof(char *));
+                if (!grown) break;
+                queries = grown; cap = nc;
+            }
+            queries[len++] = providers->gba_titles[i];
+        }
+        for (size_t i = 0; i < order_len; i++) free(order[i].folded);
+        free(order);
+    }
+    for (size_t r = 0; r < roots_len; r++) free(roots[r]);
+    free(roots);
+    /* Dedupe preserving order. */
+    size_t write = 0;
+    for (size_t i = 0; i < len; i++) {
+        int dup = 0;
+        for (size_t j = 0; j < write; j++) if (queries[j] == queries[i]) dup = 1;
+        if (!dup) queries[write++] = queries[i];
+    }
+    *count_out = write;
+    return queries;
+}
+
+int dsscc_search_libretro(DssccProviders *providers, const char *query,
+                          const char *system, const char *folder, int max_results,
+                          DssccProviderResults *out) {
+    if (!folder || !folder[0]) folder = "Named_Boxarts";
+    char **names = NULL;
+    size_t count = 0;
+    if (dsscc_libretro_load_index(providers, system, folder, &names, &count) != 0) return -1;
+    int is_gba = strcmp(system, "Game Boy Advance") == 0;
+    DssccNameEntry *entries = dsscc_precompute_name_index((const char *const *)names, count);
+    if (!entries && count > 0) {
+        dsscc_free_string_list(names, count);
+        return -1;
+    }
+    size_t alias_count = 0;
+    const char **aliases = NULL;
+    if (is_gba) {
+        aliases = libretro_alias_queries(providers, query, &alias_count);
+    } else {
+        aliases = malloc(sizeof(char *));
+        if (aliases) { aliases[0] = query; alias_count = 1; }
+    }
+    DssccQueryStats *alias_stats = NULL;
+    if (aliases && alias_count > 0) {
+        alias_stats = calloc(alias_count, sizeof(DssccQueryStats));
+        if (alias_stats) {
+            for (size_t i = 0; i < alias_count; i++) dsscc_query_stats_init(&alias_stats[i], aliases[i]);
+        }
+    }
+    ScoredName *scored = NULL;
+    size_t scored_len = 0, scored_cap = 0;
+    if (alias_stats && alias_count > 0) {
+        for (size_t i = 0; i < count; i++) {
+            const char *name = names[i];
+            if (is_gba && !region_allowed_cb(providers, name)) continue;
+            DssccNameEntry *entry = &entries[i];
+            double score = dsscc_score_from_stats(&alias_stats[0], entry);
+            int include = score >= 2.2 &&
+                          dsscc_compatible_from_stats(&alias_stats[0].content, &entry->content,
+                                                      alias_stats[0].normalized, entry->normalized);
+            for (size_t a = 1; a < alias_count; a++) {
+                DssccQueryStats *ast = &alias_stats[a];
+                if (ast->content.len == 0) continue;
+                if (!dsscc_compatible_from_stats(&ast->content, &entry->content,
+                                                 ast->normalized, entry->normalized)) {
+                    continue;
+                }
+                double alias_score = dsscc_score_from_stats(ast, entry);
+                int strong = ast->normalized && entry->normalized &&
+                             strlen(ast->normalized) >= 8 &&
+                             (strstr(entry->normalized, ast->normalized) ||
+                              strstr(ast->normalized, entry->normalized));
+                if (alias_score >= 3.8 || strong) {
+                    double boosted = alias_score + 0.2;
+                    if (boosted > score) score = boosted;
+                    include = 1;
+                }
+            }
+            if (!include) continue;
+            if (scored_len == scored_cap) {
+                size_t nc = scored_cap ? scored_cap * 2 : 32;
+                ScoredName *grown = realloc(scored, nc * sizeof(ScoredName));
+                if (!grown) break;
+                scored = grown; scored_cap = nc;
+            }
+            ScoredName *item = &scored[scored_len++];
+            item->name = name;
+            item->score = score;
+            item->rank = dsscc_variant_rank(name);
+            item->priority = is_gba ? region_priority_cb(providers, name) : 0;
+            item->folded = ascii_casefold_dup(name);
+        }
+    }
+    if (scored_len > 1) qsort(scored, scored_len, sizeof(ScoredName), cmp_scored_name);
+
+    const char **art_names = NULL;
+    size_t art_count = 0;
+    int limit = result_limit(max_results);
+    if (scored_len == 0) {
+        /* Fall back to find_boxart_name over the region-allowed subset. */
+        typedef struct { const char *name; int priority; char *folded; } AllowedSort;
+        AllowedSort *allowed = NULL;
+        size_t allowed_len = 0, allowed_cap = 0;
+        for (size_t i = 0; i < count; i++) {
+            if (is_gba && !region_allowed_cb(providers, names[i])) continue;
+            if (allowed_len == allowed_cap) {
+                size_t nc = allowed_cap ? allowed_cap * 2 : 64;
+                AllowedSort *grown = realloc(allowed, nc * sizeof(AllowedSort));
+                if (!grown) break;
+                allowed = grown; allowed_cap = nc;
+            }
+            allowed[allowed_len].name = names[i];
+            allowed[allowed_len].priority = is_gba ? region_priority_cb(providers, names[i]) : 0;
+            allowed[allowed_len].folded = ascii_casefold_dup(names[i]);
+            allowed_len++;
+        }
+        /* Insertion sort by (priority, folded name) — preview fallback only. */
+        for (size_t i = 1; i < allowed_len; i++) {
+            AllowedSort key = allowed[i];
+            size_t j = i;
+            while (j > 0) {
+                int cmp = allowed[j - 1].priority != key.priority
+                              ? (allowed[j - 1].priority > key.priority ? 1 : -1)
+                              : strcmp(allowed[j - 1].folded, key.folded);
+                if (cmp <= 0) break;
+                allowed[j] = allowed[j - 1];
+                j--;
+            }
+            allowed[j] = key;
+        }
+        /* Shallow-copy matching precomputed entries in allowed order. */
+        DssccNameEntry *subset = malloc((allowed_len ? allowed_len : 1) * sizeof(DssccNameEntry));
+        const char **allowed_names = malloc((allowed_len ? allowed_len : 1) * sizeof(char *));
+        size_t subset_len = 0;
+        if (subset && allowed_names) {
+            for (size_t i = 0; i < allowed_len; i++) {
+                allowed_names[i] = allowed[i].name;
+                for (size_t e = 0; e < count; e++) {
+                    if (entries[e].name == allowed[i].name) {
+                        subset[subset_len++] = entries[e];
+                        break;
+                    }
+                }
+            }
+        }
+        const DssccSystemInfo *info = dsscc_system_by_name(system);
+        const char *ext = info && info->extensions[0] ? info->extensions[0] : ".bin";
+        for (size_t a = 0; a < alias_count; a++) {
+            StrBuf path_buf = {0};
+            sb_puts(&path_buf, aliases[a]);
+            sb_puts(&path_buf, ext);
+            const char *found = (subset && path_buf.buf)
+                ? dsscc_find_boxart_name(path_buf.buf, aliases[a], subset, subset_len)
+                : NULL;
+            sb_free(&path_buf);
+            if (found) {
+                art_names = malloc(sizeof(char *));
+                if (art_names) { art_names[0] = found; art_count = 1; }
+                break;
+            }
+        }
+        free(subset);
+        free(allowed_names);
+        for (size_t i = 0; i < allowed_len; i++) free(allowed[i].folded);
+        free(allowed);
+    } else {
+        art_names = malloc((scored_len ? scored_len : 1) * sizeof(char *));
+        if (art_names) {
+            size_t take = scored_len < (size_t)limit ? scored_len : (size_t)limit;
+            for (size_t i = 0; i < take; i++) art_names[i] = scored[i].name;
+            art_count = take;
+        }
+    }
+
+    static const char *const IMAGE_HEADERS[] = {
+        "User-Agent", "ezflash-gba-thumbs/1.0",
+        "Accept", "image/avif,image/webp,image/png,image/jpeg,*/*",
+    };
+    for (size_t i = 0; i < art_count; i++) {
+        char *url = dsscc_libretro_raw_url(system, folder, art_names[i]);
+        FetchResult fetched;
+        int frc = url ? fetch_image_validated(providers, url, IMAGE_HEADERS,
+                                              HEADER_COUNT(IMAGE_HEADERS), &fetched) : -1;
+        free(url);
+        if (frc != 0) continue;
+        dsscc_results_push(out, "Libretro", art_names[i], system, fetched.data, fetched.len);
+    }
+    free(art_names);
+    for (size_t i = 0; i < scored_len; i++) free(scored[i].folded);
+    free(scored);
+    if (alias_stats) {
+        for (size_t i = 0; i < alias_count; i++) dsscc_query_stats_free(&alias_stats[i]);
+        free(alias_stats);
+    }
+    free(aliases);
+    dsscc_free_name_index(entries, count);
+    dsscc_free_string_list(names, count);
+    if (out->len == 0) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "No Libretro artwork match found for %s.", system);
+        if (!providers->last_error[0]) set_error(providers, msg);
+        else {
+            char current[256];
+            snprintf(current, sizeof(current), "%s", providers->last_error);
+            snprintf(msg, sizeof(msg), "%s", current);
+            set_error(providers, msg);
+        }
+        return -1;
+    }
+    return 0;
+}
+
+static int provider_order_index(const char *provider) {
+    if (!provider) return -1;
+    if (strncmp(provider, "IGDB", 4) == 0) return 3;
+    if (strncmp(provider, "TheGamesDB", 10) == 0) return 1;
+    if (strncmp(provider, "ScreenScraper", 13) == 0) return 2;
+    if (strcmp(provider, "Libretro") == 0) return 0;
+    return -1;
+}
+
+int dsscc_search_fallback(DssccProviders *providers, const char *query,
+                          const char *system, const char *folder,
+                          const char *after_provider, const char *prior_errors,
+                          int max_results, DssccProviderResults *out) {
+    static const char *const order[] = {"Libretro", "TheGamesDB", "ScreenScraper", "IGDB"};
+    int start = 0;
+    if (after_provider) {
+        int idx = provider_order_index(after_provider);
+        start = idx >= 0 ? idx + 1 : 0;
+    }
+    StrBuf errors = {0};
+    if (prior_errors && prior_errors[0]) {
+        sb_puts(&errors, prior_errors);
+    }
+    for (int pi = start; pi < 4; pi++) {
+        const char *provider = order[pi];
+        if (strcmp(provider, "Libretro") != 0 && !dsscc_provider_is_configured(providers, provider)) {
+            const char *detail = strcmp(provider, "TheGamesDB") == 0
+                ? "API key not configured (Settings → Provider Credentials)"
+                : strcmp(provider, "ScreenScraper") == 0
+                    ? "developer ID/password not configured (Settings → Provider Credentials)"
+                    : "Client ID and Client Secret not configured (Settings → Provider Credentials)";
+            if (errors.len) sb_puts(&errors, "\n");
+            sb_puts(&errors, provider);
+            sb_puts(&errors, ": ");
+            sb_puts(&errors, detail);
+            continue;
+        }
+        DssccProviderResults trial = {0};
+        int rc = -1;
+        if (strcmp(provider, "Libretro") == 0) {
+            rc = dsscc_search_libretro(providers, query, system, folder, max_results, &trial);
+        } else if (strcmp(provider, "TheGamesDB") == 0) {
+            rc = dsscc_search_thegamesdb(providers, query, system, max_results, &trial);
+        } else if (strcmp(provider, "ScreenScraper") == 0) {
+            rc = dsscc_search_screenscraper(providers, query, system, max_results, &trial);
+        } else {
+            rc = dsscc_search_igdb(providers, query, system, max_results, &trial);
+        }
+        if (rc == 0 && trial.len > 0) {
+            *out = trial;
+            sb_free(&errors);
+            return 0;
+        }
+        if (errors.len) sb_puts(&errors, "\n");
+        sb_puts(&errors, provider);
+        sb_puts(&errors, ": ");
+        sb_puts(&errors, providers->last_error);
+        dsscc_provider_results_free(&trial);
+    }
+    char msg[1024];
+    if (errors.buf && errors.buf[0]) {
+        snprintf(msg, sizeof(msg),
+                 "No usable artwork found for %s on %s. The provider fallback chain was exhausted.\n\n%s",
+                 query, system, errors.buf);
+    } else {
+        snprintf(msg, sizeof(msg), "No usable artwork found for %s on %s.", query, system);
+    }
+    set_error(providers, msg);
+    sb_free(&errors);
+    return -1;
+}
+
+int dsscc_http_get_bytes(DssccProviders *providers, const char *url,
+                         uint8_t **out, size_t *out_len) {
+    static const char *const headers[] = {
+        "User-Agent", "ezflash-gba-thumbs/1.0",
+        "Accept", "image/avif,image/webp,image/png,image/jpeg,*/*",
+    };
+    FetchResult fetched;
+    if (fetch_image_validated(providers, url, headers, HEADER_COUNT(headers), &fetched) != 0) {
+        return -1;
+    }
+    *out = fetched.data;
+    *out_len = fetched.len;
     return 0;
 }

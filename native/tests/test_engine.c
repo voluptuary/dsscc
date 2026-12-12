@@ -17,7 +17,9 @@
 #include <unistd.h>
 #endif
 
+#include "dsscc/local_pack.h"
 #include "dsscc/providers.h"
+#include "dsscc/sd_scan.h"
 
 static int failures = 0;
 static int checks = 0;
@@ -67,6 +69,7 @@ typedef struct {
 
 static int mock_respond(MockCtx *mock, const char *payload, uint8_t **out, size_t *len, int *status) {
     (void)mock;
+    if (!payload) payload = "{}";
     size_t n = strlen(payload);
     *out = malloc(n + 1);
     if (!*out) return -1;
@@ -108,6 +111,9 @@ static int mock_get(void *ctx, const char *url, const char *const *headers,
     }
     if (strstr(url, "thegamesdb.net") || strstr(url, "screenscraper.fr/img")) {
         return mock_respond(mock, "IMG-art", out, len, status);
+    }
+    if (strstr(url, "raw.githubusercontent.com")) {
+        return mock_respond(mock, "IMG-raw", out, len, status);
     }
     *status = 404;
     return mock_respond(mock, "{}", out, len, status);
@@ -380,6 +386,233 @@ static void test_igdb_cover_first_and_401_retry(void) {
     free(dir);
 }
 
+/* ------------------------------------------------------------------ */
+/* Local pack + SD scan (generated assets, mock providers)             */
+/* ------------------------------------------------------------------ */
+
+static int mkdir_one(const char *path) {
+#ifdef _WIN32
+    return _mkdir(path);
+#else
+    return mkdir(path, 0777);
+#endif
+}
+
+static void mkdirs_for_file(const char *path) {
+    char buf[1024];
+    snprintf(buf, sizeof(buf), "%s", path);
+    for (char *p = buf + 1; *p; p++) {
+        if (*p == '/' || *p == '\\') {
+            *p = '\0';
+            mkdir_one(buf);
+            *p = '/';
+        }
+    }
+}
+
+static int write_text_file(const char *path, const char *content) {
+    mkdirs_for_file(path);
+    FILE *file = fopen(path, "wb");
+    if (!file) return -1;
+    size_t len = strlen(content);
+    int ok = fwrite(content, 1, len, file) == len;
+    if (fclose(file) != 0) ok = 0;
+    return ok ? 0 : -1;
+}
+
+static char *join_test(const char *a, const char *b) {
+    size_t la = strlen(a), lb = strlen(b);
+    char *out = malloc(la + lb + 2);
+    if (!out) return NULL;
+    memcpy(out, a, la);
+    size_t pos = la;
+    if (pos == 0 || (out[pos - 1] != '/' && out[pos - 1] != '\\')) out[pos++] = '/';
+    memcpy(out + pos, b, lb + 1);
+    return out;
+}
+
+static int priority_usa_first(void *ctx, const char *title) {
+    (void)ctx;
+    if (strstr(title, "(USA)")) return 0;
+    if (strstr(title, "(Europe)")) return 1;
+    return 2;
+}
+
+static void test_local_pack_search(void) {
+    char *dir = make_temp_dir();
+    CHECK(dir != NULL);
+    char *pack_root = join_test(dir, "pack");
+    char *usa = join_test(pack_root, "Box Art/Tetris (USA).png");
+    char *europe = join_test(pack_root, "Box Art/Tetris (Europe).png");
+    CHECK(write_text_file(usa, "bad-not-an-image") == 0);
+    CHECK(write_text_file(europe, "IMG-europe") == 0);
+
+    DssccLocalPack *pack = dsscc_local_pack_load(pack_root);
+    CHECK(pack != NULL);
+    dsscc_local_pack_set_validator(pack, mock_validate, NULL);
+    CHECK(dsscc_local_pack_file_count(pack) == 2);
+
+    /* Exact probe finds an exact-named file without reading images. */
+    char *exact_path = NULL;
+    CHECK(dsscc_local_pack_exact_path(pack, "Tetris (USA)", "Game Boy", &exact_path) == 0);
+    CHECK(exact_path != NULL && strstr(exact_path, "Tetris") != NULL);
+    free(exact_path);
+
+    /* Corrupt top candidate must not block the valid runner-up. */
+    DssccProviderResults out = {0};
+    CHECK(dsscc_local_pack_search(pack, "Tetris (USA)", "Game Boy", 0, NULL, 1, &out) == 0);
+    CHECK(out.len == 1);
+    if (out.len == 1) {
+        CHECK(strstr(out.items[0].label, "(Europe)") != NULL);
+    }
+    dsscc_provider_results_free(&out);
+
+    /* Replace corrupt USA art with valid art: region priority then wins. */
+    CHECK(write_text_file(usa, "IMG-usa") == 0);
+    DssccRegionFilter regions = {0};
+    regions.region_priority = priority_usa_first;
+    out = (DssccProviderResults){0};
+    CHECK(dsscc_local_pack_search(pack, "Tetris", "Game Boy", 0, &regions, 1, &out) == 0);
+    CHECK(out.len == 1);
+    if (out.len == 1) {
+        CHECK(strstr(out.items[0].label, "(USA)") != NULL);
+        CHECK(dsscc_local_pack_result_is_exact(pack, "Tetris (USA)",
+                                               out.items[0].source_path ? out.items[0].source_path : "") == 1);
+    }
+    dsscc_provider_results_free(&out);
+    dsscc_local_pack_free(pack);
+    free(usa);
+    free(europe);
+    free(pack_root);
+    free(dir);
+}
+
+static const char *SCAN_TREE_JSON =
+    "{\"truncated\":false,\"tree\":["
+    "{\"path\":\"Named_Boxarts/Flicky (Japan).png\"},"
+    "{\"path\":\"Named_Boxarts/Donkey Kong (USA).png\"},"
+    "{\"path\":\"Named_Boxarts/Tetris (USA).png\"}]}";
+
+static void test_sd_scan_mock_run(void) {
+    char *dir = make_temp_dir();
+    CHECK(dir != NULL);
+    char *sd_root = join_test(dir, "sd");
+    char *pack_root = join_test(dir, "pack");
+    char *cache_dir = join_test(dir, "cache");
+    mkdir_one(cache_dir);
+
+    const char *rom_rels[] = {
+        "SG-1000/Flicky.sg",
+        "SC-3000/Flicky.sc",
+        "ColecoVision/Donkey Kong.col",
+        "Game Boy/Tetris (USA).gb",
+        "Game Boy/Backup/Hidden.gb",
+        "SYSTEM/KernelGame.gb",
+        "Game Boy/IMGS/Nested.gb",
+        ".hidden/Secret.gb",
+    };
+    for (size_t i = 0; i < sizeof(rom_rels) / sizeof(rom_rels[0]); i++) {
+        char *rom_path = join_test(sd_root, rom_rels[i]);
+        CHECK(write_text_file(rom_path, "synthetic rom") == 0);
+        free(rom_path);
+    }
+    char *tetris_art = join_test(pack_root, "Tetris (USA).png");
+    char *flicky_art = join_test(pack_root, "Flicky.png");
+    CHECK(write_text_file(tetris_art, "IMG-tetris") == 0);
+    CHECK(write_text_file(flicky_art, "IMG-flicky") == 0);
+
+    MockCtx mock = {0};
+    mock.tree_json = SCAN_TREE_JSON;
+    mock.tgdb_platforms_json = TGDB_PLATFORMS_JSON;
+    mock.tgdb_games_json = TGDB_GAMES_JSON;
+    mock.ss_systems_json = SS_SYSTEMS_JSON;
+    mock.ss_games_json = SS_GAMES_JSON;
+    mock.igdb_catalog_json = IGDB_CATALOG_JSON;
+    mock.igdb_games_json = IGDB_GAMES_JSON;
+    DssccProviders providers;
+    init_providers(&providers, &mock, cache_dir);
+
+    DssccExistingEntry existing[1];
+    char *tetris_rel = "Game Boy/Tetris (USA).gb";
+    existing[0].relative = tetris_rel;
+    existing[0].size = "80x80";
+    existing[0].image_path = tetris_art;
+
+    DssccSdScanOptions options;
+    memset(&options, 0, sizeof(options));
+    options.providers = &providers;
+    options.base_dir = dir;
+    options.folder = "Named_Boxarts";
+    options.local_pack_root = pack_root;
+    options.local_priority = 0;
+    options.include_gba = 1;
+    options.existing = existing;
+    options.existing_len = 1;
+
+    const char *sizes[] = {"80x80", "120x80"};
+    DssccSdScanResult result;
+    CHECK(dsscc_sd_scan(&options, sd_root, sizes, 2, &result) == 0);
+    CHECK(result.files == 5); /* SYSTEM/.hidden/IMGS excluded, Backup included */
+    if (result.download_errors_len > 0 || result.additions_len == 0) {
+        fprintf(stderr, "scan diag: files=%zu additions=%zu updates=%zu unmatched=%zu errors=%zu\n",
+                result.files, result.additions_len, result.updates_len,
+                result.unmatched_len, result.download_errors_len);
+        for (size_t i = 0; i < result.additions_len; i++) {
+            fprintf(stderr, "  add %s %s %s -> %s\n", result.additions[i].system,
+                    result.additions[i].rom_path, result.additions[i].size,
+                    result.additions[i].image_path);
+        }
+        for (size_t i = 0; i < result.download_errors_len; i++) {
+            fprintf(stderr, "  err: %s\n", result.download_errors[i]);
+        }
+        for (size_t i = 0; i < result.unmatched_games_len; i++) {
+            fprintf(stderr, "  unmatched: %s (%s)\n", result.unmatched_games[i].path,
+                    result.unmatched_games[i].diagnostic);
+        }
+    }
+    CHECK(result.download_errors_len == 0);
+    /* Updates: Tetris 80x80 existing entry updated to the local art. */
+    CHECK(result.updates_len == 1);
+    if (result.updates_len == 1) {
+        CHECK_STR(result.updates[0].size, "80x80");
+        CHECK_STR(result.updates[0].image_path, tetris_art);
+    }
+    int systems_seen = 0;
+    int tetris_local = 0, flicky_local = 0;
+    for (size_t i = 0; i < result.additions_len; i++) {
+        DssccSdAddition *add = &result.additions[i];
+        if (strcmp(add->system, "SG-1000") == 0) systems_seen |= 1;
+        if (strcmp(add->system, "SC-3000") == 0) systems_seen |= 2;
+        if (strcmp(add->system, "ColecoVision") == 0) systems_seen |= 4;
+        if (strcmp(add->system, "Game Boy") == 0) systems_seen |= 8;
+        if (strstr(add->rom_path, "Tetris") && add->image_path &&
+            strcmp(add->image_path, tetris_art) == 0) tetris_local = 1;
+        if (strstr(add->rom_path, "Flicky") && add->image_path &&
+            strcmp(add->image_path, flicky_art) == 0) flicky_local = 1;
+    }
+    CHECK(systems_seen == 15);
+    CHECK(tetris_local == 1);
+    CHECK(flicky_local == 1);
+    dsscc_sd_scan_result_free(&result);
+
+    /* Cancellation: flag preset stops the scan with no additions. */
+    int cancel_flag = 1;
+    options.cancel_flag = &cancel_flag;
+    DssccSdScanResult cancelled_result;
+    CHECK(dsscc_sd_scan(&options, sd_root, sizes, 2, &cancelled_result) == 0);
+    CHECK(cancelled_result.cancelled == 1);
+    CHECK(cancelled_result.additions_len == 0);
+    dsscc_sd_scan_result_free(&cancelled_result);
+
+    dsscc_providers_free(&providers);
+    free(tetris_art);
+    free(flicky_art);
+    free(sd_root);
+    free(pack_root);
+    free(cache_dir);
+    free(dir);
+}
+
 int main(void) {
     test_systems_table();
     test_libretro_index_and_find();
@@ -388,6 +621,8 @@ int main(void) {
     test_tgdb_hash_stops_on_403();
     test_screenscraper_search();
     test_igdb_cover_first_and_401_retry();
+    test_local_pack_search();
+    test_sd_scan_mock_run();
     if (failures) {
         fprintf(stderr, "%d of %d checks FAILED\n", failures, checks);
         return 1;

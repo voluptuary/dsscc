@@ -58,4 +58,20 @@ void dsscc_free_name_index(DssccNameEntry *entries, size_t count);
 const char *dsscc_find_boxart_name(const char *path_name, const char *title,
                                    const DssccNameEntry *entries, size_t count);
 
+/* Precomputed per-query scoring stats (see DssccNameEntry). */
+typedef struct {
+    char *normalized;
+    DssccStrSet tokens;
+    DssccStrSet content;
+    DssccStrSet regions;
+} DssccQueryStats;
+
+void dsscc_query_stats_init(DssccQueryStats *stats, const char *value);
+void dsscc_query_stats_free(DssccQueryStats *stats);
+int dsscc_compatible_from_stats(const DssccStrSet *query_content,
+                                const DssccStrSet *cand_content,
+                                const char *query_normalized,
+                                const char *cand_normalized);
+double dsscc_score_from_stats(const DssccQueryStats *query, const DssccNameEntry *cand);
+
 #endif

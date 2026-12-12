@@ -9,6 +9,8 @@ uint32_t dsscc_crc32(const uint8_t *data, size_t len, uint32_t crc);
  * md5 needs 33 bytes, sha1 needs 41). */
 void dsscc_md5_hex(const uint8_t *data, size_t len, char out[33]);
 void dsscc_sha1_hex(const uint8_t *data, size_t len, char out[41]);
+/* SHA-256 hex (needs 65 bytes). */
+void dsscc_sha256_hex(const uint8_t *data, size_t len, char out[65]);
 
 /* Streaming ROM hash: returns 0 on success, -1 on IO error. */
 typedef struct {

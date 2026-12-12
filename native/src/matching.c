@@ -926,14 +926,7 @@ char *dsscc_title_filename(const char *value) {
 /* Compatibility / scoring                                             */
 /* ------------------------------------------------------------------ */
 
-typedef struct {
-    char *normalized;
-    DssccStrSet tokens;
-    DssccStrSet content;
-    DssccStrSet regions;
-} QueryStats;
-
-static void query_stats_init(QueryStats *stats, const char *value) {
+void dsscc_query_stats_init(DssccQueryStats *stats, const char *value) {
     stats->normalized = dsscc_normalize_for_match(value);
     dsscc_strset_init(&stats->tokens);
     dsscc_strset_init(&stats->content);
@@ -947,14 +940,14 @@ static void query_stats_init(QueryStats *stats, const char *value) {
     dsscc_region_tokens(value, &stats->regions);
 }
 
-static void query_stats_free(QueryStats *stats) {
+void dsscc_query_stats_free(DssccQueryStats *stats) {
     free(stats->normalized);
     dsscc_strset_free(&stats->tokens);
     dsscc_strset_free(&stats->content);
     dsscc_strset_free(&stats->regions);
 }
 
-static int compatible_from_stats(const DssccStrSet *query_content,
+int dsscc_compatible_from_stats(const DssccStrSet *query_content,
                                  const DssccStrSet *cand_content,
                                  const char *query_normalized,
                                  const char *cand_normalized) {
@@ -982,7 +975,7 @@ static int compatible_from_stats(const DssccStrSet *query_content,
     return 0;
 }
 
-static double score_from_stats(const QueryStats *query, const DssccNameEntry *cand) {
+double dsscc_score_from_stats(const DssccQueryStats *query, const DssccNameEntry *cand) {
     size_t overlap = dsscc_strset_intersection_count(&query->tokens, &cand->tokens);
     if (query->tokens.len == 0 || cand->tokens.len == 0 || overlap == 0) return 0.0;
     double score = ((double)overlap / (double)query->tokens.len) * 3.0 +
@@ -1000,28 +993,28 @@ static double score_from_stats(const QueryStats *query, const DssccNameEntry *ca
 }
 
 int dsscc_title_search_compatible(const char *query, const char *candidate) {
-    QueryStats qs, cs;
-    query_stats_init(&qs, query);
-    query_stats_init(&cs, candidate);
-    int result = compatible_from_stats(&qs.content, &cs.content, qs.normalized, cs.normalized);
-    query_stats_free(&qs);
-    query_stats_free(&cs);
+    DssccQueryStats qs, cs;
+    dsscc_query_stats_init(&qs, query);
+    dsscc_query_stats_init(&cs, candidate);
+    int result = dsscc_compatible_from_stats(&qs.content, &cs.content, qs.normalized, cs.normalized);
+    dsscc_query_stats_free(&qs);
+    dsscc_query_stats_free(&cs);
     return result;
 }
 
 double dsscc_title_match_score(const char *query, const char *candidate) {
-    QueryStats qs, cs;
-    query_stats_init(&qs, query);
-    query_stats_init(&cs, candidate);
+    DssccQueryStats qs, cs;
+    dsscc_query_stats_init(&qs, query);
+    dsscc_query_stats_init(&cs, candidate);
     DssccNameEntry entry;
     entry.normalized = cs.normalized;
     entry.name = NULL;
     entry.tokens = cs.tokens;
     entry.content = cs.content;
     entry.regions = cs.regions;
-    double score = score_from_stats(&qs, &entry);
-    query_stats_free(&qs);
-    query_stats_free(&cs);
+    double score = dsscc_score_from_stats(&qs, &entry);
+    dsscc_query_stats_free(&qs);
+    dsscc_query_stats_free(&cs);
     return score;
 }
 
@@ -1186,8 +1179,8 @@ DssccNameEntry *dsscc_precompute_name_index(const char *const *names, size_t cou
     DssccNameEntry *entries = calloc(count ? count : 1, sizeof(DssccNameEntry));
     if (!entries) return NULL;
     for (size_t i = 0; i < count; i++) {
-        QueryStats stats;
-        query_stats_init(&stats, names[i]);
+        DssccQueryStats stats;
+        dsscc_query_stats_init(&stats, names[i]);
         entries[i].normalized = stats.normalized;
         entries[i].name = names[i];
         entries[i].tokens = stats.tokens;
@@ -1261,14 +1254,14 @@ const char *dsscc_find_boxart_name(const char *path_name, const char *title,
     double best_score = 0.0;
     const char *best_name = NULL;
     for (int qi = 0; qi < 2; qi++) {
-        QueryStats query;
-        query_stats_init(&query, queries[qi] ? queries[qi] : "");
+        DssccQueryStats query;
+        dsscc_query_stats_init(&query, queries[qi] ? queries[qi] : "");
         if (query.tokens.len == 0) {
-            query_stats_free(&query);
+            dsscc_query_stats_free(&query);
             continue;
         }
         for (size_t i = 0; i < count; i++) {
-            if (!compatible_from_stats(&query.content, &entries[i].content,
+            if (!dsscc_compatible_from_stats(&query.content, &entries[i].content,
                                        query.normalized, entries[i].normalized)) {
                 continue;
             }
@@ -1276,13 +1269,13 @@ const char *dsscc_find_boxart_name(const char *path_name, const char *title,
                 !dsscc_strset_intersects(&query.regions, &entries[i].regions)) {
                 continue;
             }
-            double score = score_from_stats(&query, &entries[i]);
+            double score = dsscc_score_from_stats(&query, &entries[i]);
             if (score > best_score) {
                 best_score = score;
                 best_name = entries[i].name;
             }
         }
-        query_stats_free(&query);
+        dsscc_query_stats_free(&query);
     }
     return best_score >= 2.2 ? best_name : NULL;
 }
