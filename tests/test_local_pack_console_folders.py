@@ -2,8 +2,9 @@
 
 Covers the "Game Boy box art picked for the NES version of the same title" bug:
 folder-name aliases for NES, Game Gear, Master System, TurboGrafx-16/PC Engine,
-Neo Geo Pocket Color, Game Boy and Game Boy Color, nested console folders, and the
-rule that art owned by another console is never borrowed.
+Neo Geo Pocket Color, Game Boy and Game Boy Color, SG-1000 (including SC-3000
+folders), ColecoVision and Atari 2600, nested console folders, and the rule
+that art owned by another console is never borrowed.
 """
 import importlib.util
 import io
@@ -99,9 +100,16 @@ class FolderAliasTests(unittest.TestCase):
                 self.assertEqual(specific, frozenset({APP_MODULE.LOCAL_PACK_OTHER_CONSOLE}))
 
     def test_no_folder_key_is_shared_between_supported_consoles(self):
+        # SG-1000 and SC-3000 share one artwork library and repository, so
+        # folders named after it ("sg1000", "segasg1000") are the only keys
+        # owned by both systems.
+        shared = {"sg1000", "segasg1000"}
         for key, owners in APP_MODULE.LOCAL_PACK_FOLDER_OWNERS.items():
             with self.subTest(key=key):
-                self.assertEqual(len(owners), 1, f"{key!r} is claimed by {sorted(owners)}")
+                if key in shared:
+                    self.assertEqual(owners, frozenset({"SG-1000", "SC-3000"}))
+                else:
+                    self.assertEqual(len(owners), 1, f"{key!r} is claimed by {sorted(owners)}")
 
     def test_commonly_named_folders_resolve_to_the_expected_console(self):
         expected = {
@@ -148,6 +156,15 @@ class FolderAliasTests(unittest.TestCase):
             "Atari 2600 VCS": "Atari 2600",
             "Atari VCS": "Atari 2600",
             "2600": "Atari 2600",
+            # "SG-1000"/"Sega SG-1000" folders are shared by SG-1000 and
+            # SC-3000 (one library); see test_shared_sg_1000_folder_names.
+            "Sega Game 1000": "SG-1000",
+            "SC-3000": "SC-3000",
+            "Sega SC-3000": "SC-3000",
+            "ColecoVision": "ColecoVision",
+            "Colecovision": "ColecoVision",
+            "Coleco Vision": "ColecoVision",
+            "Coleco - ColecoVision": "ColecoVision",
             # Parenthesised noise on an otherwise known name still resolves.
             "NES (USA)": NES,
             "Nintendo (NES)": NES,
@@ -207,6 +224,9 @@ class CrossConsoleMatchingTests(unittest.TestCase):
             "Game Boy Color": "Game Gear",
             "Game Boy Advance": "Game Gear",
             "Atari 2600": NES,
+            "SG-1000": "ColecoVision",
+            "SC-3000": "ColecoVision",
+            "ColecoVision": "SG-1000",
         }
         for system, aliases in APP_MODULE.LOCAL_PACK_DIRECTORY_ALIASES.items():
             for folder in aliases:
@@ -290,7 +310,7 @@ class CrossConsoleMatchingTests(unittest.TestCase):
             pack.add("Super Nintendo", "Box Art")
             pack.add("Sega Genesis", "Box Art")
             pack.add("Arcade", "Box Art")
-            for system in (NES, "Master System", "PC Engine", "Neo Geo Pocket Color", "Game Gear"):
+            for system in (NES, "Master System", "PC Engine", "Neo Geo Pocket Color", "Game Gear", "SG-1000", "SC-3000", "ColecoVision"):
                 with self.subTest(system=system):
                     self.assertIsNone(pack.lookup(system))
             self.assertEqual(pack.lookup("Game Boy"), "Game Boy/Box Art")

@@ -77,6 +77,26 @@ class ThumbnailOutputPathTests(unittest.TestCase):
             infer_relative_rom_path(path, "Game Boy"), "Game Boy/T/Tetris.gb"
         )
 
+    def test_infer_accepts_either_half_of_a_combined_system_name(self):
+        for folder in ("SG-1000", "SC-3000"):
+            with self.subTest(folder=folder):
+                path = Path(f"/mnt/roms/{folder}/Flicky.sg")
+                self.assertEqual(
+                    infer_relative_rom_path(path, "SG-1000/SC-3000"),
+                    f"{folder}/Flicky.sg",
+                )
+
+    def test_system_folder_root_keeps_prefix_for_combined_system_name(self):
+        with tempfile.TemporaryDirectory() as root_dir:
+            root = Path(root_dir) / "SC-3000"
+            rom = root / "Flicky.sc"
+            rom.parent.mkdir(parents=True)
+            rom.touch()
+            self.assertEqual(
+                relative_path_from_root(root, rom, "SG-1000/SC-3000"),
+                "SC-3000/Flicky.sc",
+            )
+
     def test_infer_returns_empty_if_system_anchor_is_missing(self):
         path = Path("/mnt/roms/T/Tetris.gb")
         self.assertEqual(infer_relative_rom_path(path, "Game Boy"), "")

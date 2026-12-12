@@ -112,6 +112,10 @@ LIBRETRO_SYSTEMS = {
     "Master System": {"repo": "Sega_-_Master_System_-_Mark_III", "extensions": (".sms",)},
     "Game Gear": {"repo": "Sega_-_Game_Gear", "extensions": (".gg",)},
     "SG-1000": {"repo": "Sega_-_SG-1000", "extensions": (".sg",)},
+    # SC-3000 has its own entry scoped to .sc files, but shares the SG-1000
+    # Libretro repository and provider platforms; there is no separate
+    # SC-3000 thumbnail repository or provider platform.
+    "SC-3000": {"repo": "Sega_-_SG-1000", "extensions": (".sc",)},
     "PC Engine": {"repo": "NEC_-_PC_Engine_-_TurboGrafx_16", "extensions": (".pce",)},
     "Neo Geo Pocket": {"repo": "SNK_-_Neo_Geo_Pocket", "extensions": (".ngp", ".ngc")},
     "Neo Geo Pocket Color": {"repo": "SNK_-_Neo_Geo_Pocket_Color", "extensions": (".ngpc",)},
@@ -122,7 +126,9 @@ LIBRETRO_SYSTEMS = {
     "ZX Spectrum": {"repo": "Sinclair_-_ZX_Spectrum", "extensions": (".z80",)},
     "ColecoVision": {"repo": "Coleco_-_ColecoVision", "extensions": (".col",)},
     "Arcadia 2001": {"repo": "Emerson_-_Arcadia_2001", "extensions": (".arc",)},
-    "Super Cassette Vision": {"repo": "Epoch_-_Super_Cassette_Vision", "extensions": (".sc",)},
+    # Super Cassette Vision dumps are .bin/.0, which other systems already
+    # claim, so .scv is its unique scan extension; .sc is SC-3000 (above).
+    "Super Cassette Vision": {"repo": "Epoch_-_Super_Cassette_Vision", "extensions": (".scv",)},
     "Atari 2600": {"repo": "Atari_-_2600", "extensions": (".a26",)},
 }
 SYSTEM_BY_EXTENSION = {
@@ -158,6 +164,7 @@ THEGAMESDB_PLATFORM_ALIASES = {
     "Master System": ("Sega Master System", "Master System"),
     "Game Gear": ("Sega Game Gear", "Game Gear"),
     "SG-1000": ("SEGA SG-1000", "SG-1000"),
+    "SC-3000": ("SEGA SG-1000", "SG-1000"),
     "PC Engine": ("TurboGrafx 16", "TurboGrafx-16", "NEC PC Engine", "PC Engine"),
     "Neo Geo Pocket": ("Neo Geo Pocket",),
     "Neo Geo Pocket Color": ("Neo Geo Pocket Color",),
@@ -179,6 +186,7 @@ SCREENSCRAPER_SYSTEM_ALIASES = {
     "Master System": ("Master System", "Sega Master System", "Mark III"),
     "Game Gear": ("Game Gear", "Sega Game Gear"),
     "SG-1000": ("SG-1000", "Sega SG-1000", "SEGA SG-1000"),
+    "SC-3000": ("SG-1000", "Sega SG-1000", "SEGA SG-1000"),
     "PC Engine": ("PC Engine", "NEC PC Engine", "TurboGrafx-16", "TurboGrafx 16"),
     "Neo Geo Pocket": ("Neo Geo Pocket", "SNK Neo Geo Pocket"),
     "Neo Geo Pocket Color": ("Neo Geo Pocket Color", "SNK Neo Geo Pocket Color"),
@@ -200,6 +208,7 @@ IGDB_PLATFORM_ALIASES = {
     "Master System": ("Master System", "Sega Master System"),
     "Game Gear": ("Game Gear", "Sega Game Gear"),
     "SG-1000": ("SG-1000", "Sega SG-1000"),
+    "SC-3000": ("SG-1000", "Sega SG-1000"),
     "PC Engine": ("PC Engine", "TurboGrafx-16", "TurboGrafx-16/PC Engine"),
     "Neo Geo Pocket": ("Neo Geo Pocket",),
     "Neo Geo Pocket Color": ("Neo Geo Pocket Color",),
@@ -288,6 +297,9 @@ LOCAL_PACK_DIRECTORY_ALIASES = {
         "NGP Color",
         "NGP Colour",
     ),
+    "SG-1000": ("Sega Game 1000",),
+    "SC-3000": ("Sega SC-3000",),
+    "ColecoVision": ("Coleco Vision",),
     "Atari 2600": (
         "Atari 2600 VCS",
         "Atari VCS",
@@ -1083,6 +1095,16 @@ def display_libretro_name(name: str) -> str:
 
 def system_for_path(path: Path) -> str | None:
     return SYSTEM_BY_EXTENSION.get(path.suffix.casefold())
+
+
+# System names used by earlier versions in saved settings and scan reports.
+_LEGACY_SYSTEM_NAMES = {"sg-1000/sc-3000": "SG-1000"}
+
+
+def canonical_system_name(value: str) -> str:
+    """Map a legacy saved system name to its current display name."""
+    name = str(value or "")
+    return _LEGACY_SYSTEM_NAMES.get(name.casefold(), name)
 
 
 class Providers:
@@ -4612,7 +4634,7 @@ class ThumbnailScraperApp(tk.Tk):
                 imported = [
                     {
                         "title": str(item["title"]),
-                        "system": str(item.get("system", DEFAULT_SYSTEM)),
+                        "system": canonical_system_name(str(item.get("system", DEFAULT_SYSTEM))),
                         "path": str(item.get("path", "")),
                         "relative": str(item.get("relative", "")),
                     }
@@ -6964,8 +6986,9 @@ class ThumbnailScraperApp(tk.Tk):
                 self.custom_output_layout_var.set("Custom")
             if data.get("preview_provider") in PROVIDER_VALUES:
                 self.preview_provider_var.set(data["preview_provider"])
-            if data.get("preview_system") in LIBRETRO_SYSTEMS:
-                self.preview_system_var.set(data["preview_system"])
+            saved_preview_system = canonical_system_name(data.get("preview_system", ""))
+            if saved_preview_system in LIBRETRO_SYSTEMS:
+                self.preview_system_var.set(saved_preview_system)
             legacy_source = data.get("libretro_source")
             build_source = data.get("build_libretro_source", legacy_source)
             preview_source = data.get("preview_libretro_source", legacy_source)
@@ -7017,6 +7040,7 @@ class ThumbnailScraperApp(tk.Tk):
                 item.setdefault("image_path", "")
                 item.setdefault("size", "80x80")
                 item.setdefault("system", system_for_path(Path(item["rom_path"])) if item["rom_path"] else "")
+                item["system"] = canonical_system_name(item.get("system", ""))
                 try:
                     item["new_code"] = validate_custom_art_name(item["new_code"])
                     custom_loaded.append(CustomRomItem(**item))

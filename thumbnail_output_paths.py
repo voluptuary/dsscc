@@ -48,6 +48,15 @@ def mirrored_thumbnail_path(
     return destination
 
 
+def _system_folder_names(system_name: str) -> set[str]:
+    """Folder names that may anchor a system, e.g. both halves of SG-1000/SC-3000."""
+    return {
+        part.strip().casefold()
+        for part in str(system_name).split("/")
+        if part.strip()
+    }
+
+
 def infer_relative_rom_path(rom_path: Path, system_name: str) -> str:
     """Infer a mirrored path when a manually selected ROM lives below its system folder.
 
@@ -56,12 +65,12 @@ def infer_relative_rom_path(rom_path: Path, system_name: str) -> str:
     name, return an empty string and let the application use CUSTOM output.
     """
     path = Path(rom_path)
-    expected = system_name.casefold().strip()
+    expected = _system_folder_names(system_name)
     if not expected:
         return ""
     parts = path.parts
     for index, part in enumerate(parts[:-1]):
-        if part.casefold() == expected:
+        if part.casefold() in expected:
             return PurePosixPath(*parts[index:]).as_posix()
     return ""
 
@@ -83,7 +92,7 @@ def relative_path_from_root(root: Path, rom_path: Path, system_name: str = "") -
     relative_parts = PurePosixPath(relative).parts
     if (
         system_name
-        and root_path.name.casefold() == system_name.casefold()
+        and root_path.name.casefold() in _system_folder_names(system_name)
         and (not relative_parts or relative_parts[0].casefold() != root_path.name.casefold())
     ):
         relative = PurePosixPath(root_path.name, relative).as_posix()

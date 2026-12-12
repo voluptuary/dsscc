@@ -35,7 +35,7 @@ DEFAULT_HEIGHT = 80
 TITLE_FILE_EXTENSIONS = {
     ".gba", ".agb", ".bin", ".mb", ".gb", ".gbc", ".nes", ".sms",
     ".gg", ".sg", ".pce", ".ngp", ".ngc", ".ngpc", ".ws", ".wsc",
-    ".rom", ".sv", ".z80", ".col", ".arc", ".sc", ".a26",
+    ".rom", ".sv", ".z80", ".col", ".arc", ".sc", ".scv", ".a26",
     ".png", ".jpg", ".jpeg", ".bmp", ".webp",
 }
 MAX_OUTPUT_DIMENSION = 4096

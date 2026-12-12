@@ -1,5 +1,10 @@
 # Changelog
 
+## v2.0.9 - SG-1000/SC-3000 and ColecoVision scanning
+
+- Added SC-3000 (`.sc`) as its own system alongside SG-1000 (`.sg`), each scoped to its own extension while sharing the SG-1000 artwork repository and provider platforms, and completed SG-1000, SC-3000, and ColecoVision (`.col`) local-pack console folder support.
+- Moved Super Cassette Vision scanning from `.sc` to the unique `.scv` extension so `.sc` files are no longer matched against the wrong system.
+
 ## v2.0.8 - Atari 2600 support, artwork matching fixes, and Image Converter
 
 - Added complete Atari 2600 (`.a26`) thumbnail scraping and local-pack console folder support.
