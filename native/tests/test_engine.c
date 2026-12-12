@@ -304,6 +304,27 @@ static void test_libretro_failure_negative_cache(void) {
     free(dir);
 }
 
+/* A failed search must not leak its error text into the next search. */
+static void test_provider_error_not_stale(void) {
+    char *dir = make_temp_dir();
+    CHECK(dir != NULL);
+    MockCtx mock = {0};
+    mock.tree_json = TREE_JSON;
+    DssccProviders providers;
+    init_providers(&providers, &mock, dir);
+
+    DssccProviderResults out = {0};
+    CHECK(dsscc_search_libretro(&providers, "Zzzqqq Nonexistent", "Game Boy",
+                                "Named_Boxarts", 4, &out) != 0);
+    CHECK(strstr(providers.last_error, "Game Boy") != NULL);
+    CHECK(dsscc_search_libretro(&providers, "Zzzqqq Nonexistent", "SG-1000",
+                                "Named_Boxarts", 4, &out) != 0);
+    CHECK(strstr(providers.last_error, "SG-1000") != NULL);
+    dsscc_provider_results_free(&out);
+    dsscc_providers_free(&providers);
+    free(dir);
+}
+
 static void test_tgdb_search_and_memo(void) {
     char *dir = make_temp_dir();
     CHECK(dir != NULL);
@@ -1151,6 +1172,7 @@ int main(void) {
     test_systems_table();
     test_libretro_index_and_find();
     test_libretro_failure_negative_cache();
+    test_provider_error_not_stale();
     test_tgdb_search_and_memo();
     test_tgdb_hash_stops_on_403();
     test_screenscraper_search();

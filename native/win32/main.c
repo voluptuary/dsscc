@@ -59,7 +59,7 @@ enum {
     IDC_E_TO_SAV, IDC_E_TO_ESV, IDC_E_REFRESH,
     /* Image Converter */
     IDC_I_IMPORT, IDC_I_SOURCE, IDC_I_SIZE, IDC_I_ZOOM, IDC_I_MOVEX,
-    IDC_I_MOVEY, IDC_I_PREVIEW, IDC_I_EXPORT, IDC_I_INFO,
+    IDC_I_MOVEY, IDC_I_PREVIEW, IDC_I_EXPORT, IDC_I_INFO, IDC_I_RESET,
     /* Settings */
     IDC_SET_TGDB, IDC_SET_SS_ID, IDC_SET_SS_PASS, IDC_SET_SS_USER,
     IDC_SET_SS_USERPASS, IDC_SET_IGDB_ID, IDC_SET_IGDB_SECRET, IDC_SET_IGDB_TOKEN,
@@ -239,7 +239,11 @@ static int write_bytes_atomic_file(const char *path, const uint8_t *data, size_t
     int ok = len == 0 || fwrite(data, 1, len, file) == len;
     if (fclose(file) != 0) ok = 0;
     if (!ok) { remove(temp_path); return -1; }
-    if (rename(temp_path, path) != 0) { remove(temp_path); return -1; }
+    /* CRT rename may refuse to replace an existing file on Windows. */
+    if (!MoveFileExA(temp_path, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        remove(temp_path);
+        return -1;
+    }
     return 0;
 }
 
@@ -938,11 +942,17 @@ typedef struct {
     char *error;
 } SearchDone;
 
+static int ensure_local_pack_loaded(void);
+
 static int run_provider_search(const char *provider, const char *query,
                                const char *system, const char *source,
                                int max_results, DssccProviderResults *out) {
     if (strcmp(provider, "Local Pack") == 0) {
-        if (!g_app.local_pack) return -1;
+        if (!ensure_local_pack_loaded()) {
+            snprintf(g_app.providers.last_error, sizeof(g_app.providers.last_error),
+                     "Could not load the local artwork pack. Check the Local Artwork Pack folder in Settings.");
+            return -1;
+        }
         return dsscc_local_pack_search(g_app.local_pack, query, system, 1,
                                        &g_app.providers.regions, max_results, out);
     }
@@ -1184,6 +1194,7 @@ static void add_search_result_to_custom(void) {
     entry->crop_json = current_crop_json(pane, IDC_S_ZOOM, IDC_S_MOVEX, IDC_S_MOVEY);
     free(query); free(system); free(size_text);
     refresh_custom_list();
+    save_settings();
     set_text(g_app.status, "Added to Custom Pack.");
 }
 
@@ -1240,7 +1251,7 @@ static void add_search_exception(void) {
     entry->provider = xstrdup(result->provider);
     entry->label = xstrdup(result->label);
     entry->source = strcmp(result->provider, "Libretro") == 0
-                        ? xstrdup(combo_text(GetDlgItem(pane, IDC_S_SOURCE))) : xstrdup("");
+                        ? combo_text(GetDlgItem(pane, IDC_S_SOURCE)) : xstrdup("");
     entry->local_path = xstrdup("");
     entry->crop_json = current_crop_json(pane, IDC_S_ZOOM, IDC_S_MOVEX, IDC_S_MOVEY);
     free(cleaned);
@@ -2581,7 +2592,7 @@ static void build_converter_pane(HWND pane) {
         }
         y += 38;
     }
-    make_button("Reset Crop", 14, y, 220, 28, pane, -1); y += 40;
+    make_button("Reset Crop", 14, y, 220, 28, pane, IDC_I_RESET); y += 40;
     make_button("Export .bmp...", 14, y, 220, 34, pane, IDC_I_EXPORT);
     make_control(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
                  290, 40, 430, 300, pane, IDC_I_PREVIEW);
@@ -2636,6 +2647,14 @@ static LRESULT CALLBACK pane_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         FillRect((HDC)wp, &rect, brush);
         DeleteObject(brush);
         return 1;
+    }
+    /* Controls inside a pane send notifications to the pane, not the main
+     * window; Win32 does not bubble them, so forward the ones the main
+     * window proc handles. Without this every pane button is dead. */
+    if (msg == WM_COMMAND || msg == WM_NOTIFY || msg == WM_HSCROLL ||
+        msg == WM_VSCROLL || msg == WM_DRAWITEM) {
+        HWND parent = GetParent(hwnd);
+        if (parent) return SendMessageW(parent, msg, wp, lp);
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
@@ -3554,11 +3573,16 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 TabCtrl_InsertItem(g_app.tabs, i, &item);
                 free(item.pszText);
             }
-            /* Panes inside the tab display area. */
+            /* Panes inside the tab display area. Tab item rects are in
+             * tab-control client coordinates, so offset by the tab
+             * control's top edge (70) before placing the panes. */
             RECT tab_rect;
             TabCtrl_GetItemRect(g_app.tabs, 0, &tab_rect);
-            int pane_x = 12, pane_y = tab_rect.bottom + 6;
-            int pane_w = 1136, pane_h = 700;
+            int pane_x = 12;
+            int pane_y = 70 + (tab_rect.bottom - tab_rect.top) + 6;
+            int pane_w = 1136;
+            int pane_h = 800 - pane_y - 4;
+            if (pane_h < 200) pane_h = 200;
             for (int i = 0; i < 7; i++) {
                 g_app.panes[i] = CreateWindowExW(0, L"DssccPane", L"",
                                                  WS_CHILD, pane_x, pane_y, pane_w, pane_h,
@@ -3877,6 +3901,16 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             free(data);
                         }
                     }
+                    return 0;
+                }
+                case IDC_I_RESET: {
+                    HWND zoom_h = GetDlgItem(g_app.panes[5], IDC_I_ZOOM);
+                    HWND move_x_h = GetDlgItem(g_app.panes[5], IDC_I_MOVEX);
+                    HWND move_y_h = GetDlgItem(g_app.panes[5], IDC_I_MOVEY);
+                    if (zoom_h) SendMessageW(zoom_h, TBM_SETPOS, TRUE, 100);
+                    if (move_x_h) SendMessageW(move_x_h, TBM_SETPOS, TRUE, 100);
+                    if (move_y_h) SendMessageW(move_y_h, TBM_SETPOS, TRUE, 100);
+                    refresh_converter_preview();
                     return 0;
                 }
                 case IDC_I_EXPORT: {

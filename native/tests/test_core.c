@@ -214,6 +214,19 @@ static void test_bmp(void) {
     CHECK(dsscc_bmp_encode(&opaque, -1, &encoded, &encoded_len) == 0);
     CHECK(memcmp(encoded + 6, "DST1", 4) != 0);
     free(encoded);
+
+    /* File writer creates missing parent directories (mirrors Python). */
+    const char *nested = "dsscc_bmp_nested_test/a/b/out.bmp";
+    CHECK(dsscc_write_bmp_file(&opaque, nested, -1) == 0);
+    FILE *probe = fopen(nested, "rb");
+    CHECK(probe != NULL);
+    if (probe) {
+        uint8_t head[10] = {0};
+        CHECK(fread(head, 1, sizeof(head), probe) == sizeof(head));
+        CHECK(head[0] == 'B' && head[1] == 'M');
+        fclose(probe);
+    }
+    remove(nested);
 }
 
 static void test_json(void) {

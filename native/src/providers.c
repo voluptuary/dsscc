@@ -6,7 +6,20 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 #include "dsscc/json.h"
+
+/* CRT rename may refuse to replace an existing destination on Windows. */
+static int replace_file_atomic(const char *from, const char *to) {
+#ifdef _WIN32
+    return MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) ? 0 : -1;
+#else
+    return rename(from, to);
+#endif
+}
 
 /* ------------------------------------------------------------------ */
 /* Small utilities                                                     */
@@ -56,6 +69,12 @@ static void set_error(DssccProviders *providers, const char *message) {
     if (providers && message) {
         snprintf(providers->last_error, sizeof(providers->last_error), "%s", message);
     }
+}
+
+/* Each provider search starts with a clean error slot; otherwise a stale
+ * message from an earlier search leaks into later fallback reports. */
+static void clear_error(DssccProviders *providers) {
+    if (providers) providers->last_error[0] = '\0';
 }
 
 static int is_retryable_status(int status) {
@@ -212,7 +231,7 @@ static int write_file_atomic(const char *path, const char *text) {
     int ok = fwrite(text, 1, len, file) == len;
     if (fclose(file) != 0) ok = 0;
     if (!ok) { remove(temp_path); return -1; }
-    if (rename(temp_path, path) != 0) { remove(temp_path); return -1; }
+    if (replace_file_atomic(temp_path, path) != 0) { remove(temp_path); return -1; }
     return 0;
 }
 
@@ -1268,6 +1287,7 @@ static void free_ranked_games(RankedGame *ranked, size_t count) {
 int dsscc_search_thegamesdb(DssccProviders *providers, const char *query,
                             const char *system, int max_results,
                             DssccProviderResults *out) {
+    clear_error(providers);
     if (!providers->credentials.tgdb_key || !providers->credentials.tgdb_key[0]) {
         set_error(providers, "TheGamesDB fallback needs an API key. Add one under Settings → Provider Credentials.");
         return -1;
@@ -1331,6 +1351,7 @@ static void append_hash_error(char *accumulated, size_t cap, const char *entry) 
 int dsscc_search_thegamesdb_hash(DssccProviders *providers, const char *const *hash_values,
                                  const char *query, const char *system,
                                  DssccProviderResults *out) {
+    clear_error(providers);
     if (!providers->credentials.tgdb_key || !providers->credentials.tgdb_key[0]) {
         set_error(providers, "TheGamesDB hash matching needs an API key in Settings → Provider Credentials.");
         return -1;
@@ -1776,6 +1797,7 @@ static RankedGame *ss_rank_games(const DssccJson *games, const char *query, size
 int dsscc_search_screenscraper(DssccProviders *providers, const char *query,
                                const char *system, int max_results,
                                DssccProviderResults *out) {
+    clear_error(providers);
     if (!ss_credentials_ok(providers)) return -1;
     char system_id[64];
     if (ss_system_id(providers, system, system_id, sizeof(system_id)) != 0) return -1;
@@ -1835,6 +1857,7 @@ int dsscc_search_screenscraper_hash(DssccProviders *providers, const char *rom_p
                                     const char *crc, const char *md5, const char *sha1,
                                     uint64_t rom_size, const char *query,
                                     const char *system, DssccProviderResults *out) {
+    clear_error(providers);
     if (!ss_credentials_ok(providers)) return -1;
     char system_id[64];
     if (ss_system_id(providers, system, system_id, sizeof(system_id)) != 0) return -1;
@@ -2099,6 +2122,7 @@ static int igdb_platform_id(DssccProviders *providers, const char *system) {
 int dsscc_search_igdb(DssccProviders *providers, const char *query,
                       const char *system, int max_results,
                       DssccProviderResults *out) {
+    clear_error(providers);
     int platform_id = igdb_platform_id(providers, system);
     if (platform_id < 0) return -1;
     StrBuf body = {0};
@@ -2388,6 +2412,7 @@ static const char **libretro_alias_queries(DssccProviders *providers, const char
 int dsscc_search_libretro(DssccProviders *providers, const char *query,
                           const char *system, const char *folder, int max_results,
                           DssccProviderResults *out) {
+    clear_error(providers);
     if (!folder || !folder[0]) folder = "Named_Boxarts";
     char **names = NULL;
     size_t count = 0;

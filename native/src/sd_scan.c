@@ -8,10 +8,21 @@
 #include <time.h>
 
 #ifdef _WIN32
+#include <direct.h>
 #include <process.h>
+#include <windows.h>
 #else
 #include <unistd.h>
 #endif
+
+/* CRT rename may refuse to replace an existing destination on Windows. */
+static int replace_file_atomic(const char *from, const char *to) {
+#ifdef _WIN32
+    return MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) ? 0 : -1;
+#else
+    return rename(from, to);
+#endif
+}
 
 #include "dsscc/hash.h"
 #include "dsscc/local_pack.h"
@@ -342,7 +353,7 @@ static int write_bytes_atomic(const char *path, const uint8_t *data, size_t len)
     int ok = len == 0 || fwrite(data, 1, len, file) == len;
     if (fclose(file) != 0) ok = 0;
     if (!ok) { remove(temp_path); return -1; }
-    if (rename(temp_path, path) != 0) { remove(temp_path); return -1; }
+    if (replace_file_atomic(temp_path, path) != 0) { remove(temp_path); return -1; }
     return 0;
 }
 

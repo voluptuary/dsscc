@@ -5,10 +5,49 @@
 #include <string.h>
 #include <time.h>
 #ifdef _WIN32
+#include <direct.h>
 #include <process.h>
+#include <windows.h>
 #else
 #include <unistd.h>
 #endif
+#include <sys/stat.h>
+
+static int mkdir_one_bmp(const char *path) {
+#ifdef _WIN32
+    return _mkdir(path);
+#else
+    return mkdir(path, 0777);
+#endif
+}
+
+/* Mirrors Python's path.parent.mkdir(parents=True, exist_ok=True). */
+static void mkdir_parents_bmp(const char *path) {
+    char parent[1024];
+    snprintf(parent, sizeof(parent), "%s", path);
+    char *slash = strrchr(parent, '/');
+    char *bslash = strrchr(parent, '\\');
+    if (bslash && (!slash || bslash > slash)) slash = bslash;
+    if (!slash) return;
+    *slash = '\0';
+    for (char *p = parent + 1; *p; p++) {
+        if (*p == '/' || *p == '\\') {
+            *p = '\0';
+            mkdir_one_bmp(parent);
+            *p = '/';
+        }
+    }
+    mkdir_one_bmp(parent);
+}
+
+/* CRT rename may refuse to replace an existing destination on Windows. */
+static int replace_file_atomic(const char *from, const char *to) {
+#ifdef _WIN32
+    return MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) ? 0 : -1;
+#else
+    return rename(from, to);
+#endif
+}
 
 static uint8_t lut_red5(int v) { return (uint8_t)(v >> 3); }
 static uint8_t lut_green_low(int v) { return (uint8_t)(((v >> 3) & 7) << 5); }
@@ -90,6 +129,7 @@ int dsscc_write_bmp_file(const DssccImage *image, const char *path,
     uint8_t *encoded = NULL;
     size_t encoded_len = 0;
     if (dsscc_bmp_encode(image, mark_transparency, &encoded, &encoded_len) != 0) return -1;
+    mkdir_parents_bmp(path);
     char temp_path[1024];
     long pid = 0;
 #ifdef _WIN32
@@ -115,7 +155,7 @@ int dsscc_write_bmp_file(const DssccImage *image, const char *path,
         remove(temp_path);
         return -1;
     }
-    if (rename(temp_path, path) != 0) {
+    if (replace_file_atomic(temp_path, path) != 0) {
         remove(temp_path);
         return -1;
     }
