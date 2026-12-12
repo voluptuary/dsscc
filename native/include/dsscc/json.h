@@ -41,4 +41,15 @@ double dsscc_json_number(const DssccJson *value);
 /* Appends a JSON-escaped string literal (including quotes) to buf. */
 int dsscc_json_escape_append(char **buf, size_t *len, size_t *cap, const char *value);
 
+/* Serializes a DOM value (compact). Returns malloc'd text or NULL. */
+char *dsscc_json_stringify(const DssccJson *value);
+
+/* DOM builders/mutators (take ownership of value/child). */
+DssccJson *dsscc_json_new(DssccJsonType type);
+DssccJson *dsscc_json_new_string(const char *text);
+DssccJson *dsscc_json_new_number(double number);
+DssccJson *dsscc_json_new_bool(int boolean);
+int dsscc_json_object_set(DssccJson *object, const char *key, DssccJson *value);
+int dsscc_json_array_push(DssccJson *array, DssccJson *value);
+
 #endif

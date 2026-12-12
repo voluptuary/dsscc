@@ -161,8 +161,10 @@ static char *mock_refresh(void *ctx) {
 
 static char *make_temp_dir(void) {
 #ifdef _WIN32
+    static int counter = 0;
     char path[256];
-    snprintf(path, sizeof(path), "dsscc_engine_tmp_%ld", (long)_getpid());
+    snprintf(path, sizeof(path), "dsscc_engine_tmp_%ld_%d_%ld",
+             (long)_getpid(), counter++, (long)time(NULL));
     _mkdir(path);
     return strdup(path);
 #else

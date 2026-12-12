@@ -2,6 +2,7 @@
 
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE 1
 #endif
 #include <ctype.h>
 #include <stdio.h>
@@ -20,6 +21,13 @@ static char *xstrdup(const char *s) {
 #else
 #include <dirent.h>
 #include <sys/stat.h>
+#endif
+
+#ifndef S_IFMT
+#define S_IFMT 0170000
+#endif
+#ifndef S_IFDIR
+#define S_IFDIR 0040000
 #endif
 
 static int cmp_ci(const void *a, const void *b) {
@@ -99,7 +107,7 @@ static int walk_dir(const char *dir, DssccWalkFn fn, void *ctx, int depth) {
 #else
         {
             struct stat st;
-            is_dir = stat(full, &st) == 0 && S_ISDIR(st.st_mode);
+            is_dir = stat(full, &st) == 0 && ((st.st_mode & S_IFMT) == S_IFDIR);
         }
 #endif
         int prune = fn(ctx, full, is_dir);
@@ -161,7 +169,7 @@ int dsscc_list_subdirs(const char *root, char ***out_paths, size_t *count_out) {
             if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
             char *full = join_path(root, entry->d_name);
             struct stat st;
-            int is_dir = full && stat(full, &st) == 0 && S_ISDIR(st.st_mode);
+            int is_dir = full && stat(full, &st) == 0 && ((st.st_mode & S_IFMT) == S_IFDIR);
             if (!is_dir) { free(full); continue; }
             if (list.count == list.cap) {
                 size_t nc = list.cap ? list.cap * 2 : 16;

@@ -8,6 +8,13 @@
 
 #include "fs_walk.h"
 
+#ifndef S_IFMT
+#define S_IFMT 0170000
+#endif
+#ifndef S_IFDIR
+#define S_IFDIR 0040000
+#endif
+
 /* ------------------------------------------------------------------ */
 /* Small helpers                                                       */
 /* ------------------------------------------------------------------ */
@@ -433,7 +440,7 @@ static void free_split(char **parts, size_t count) {
 DssccLocalPack *dsscc_local_pack_load(const char *root) {
     if (!root || !root[0]) return NULL;
     struct stat st;
-    if (stat(root, &st) != 0 || !S_ISDIR(st.st_mode)) return NULL;
+    if (stat(root, &st) != 0 || !((st.st_mode & S_IFMT) == S_IFDIR)) return NULL;
     CollectCtx collect = {0};
     if (dsscc_walk_tree(root, collect_cb, &collect) != 0) {
         for (size_t i = 0; i < collect.len; i++) free(collect.paths[i]);

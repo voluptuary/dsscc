@@ -30,6 +30,7 @@ static int buf_putc(char **buf, size_t *len, size_t *cap, char ch) {
         *cap = new_cap;
     }
     (*buf)[(*len)++] = ch;
+    (*buf)[*len] = '\0';
     return 0;
 }
 
@@ -413,4 +414,154 @@ int dsscc_json_escape_append(char **buf, size_t *len, size_t *cap, const char *v
         }
     }
     return buf_putc(buf, len, cap, '"');
+}
+
+static int stringify_append(const DssccJson *value, char **buf, size_t *len, size_t *cap);
+
+static int putc_app(char **buf, size_t *len, size_t *cap, char c) {
+    return buf_putc(buf, len, cap, c);
+}
+
+static int stringify_append(const DssccJson *value, char **buf, size_t *len, size_t *cap) {
+    if (!value) return buf_putc(buf, len, cap, '0') == 0 ? 0 : -1;
+    switch (value->type) {
+        case DSSCC_JSON_NULL:
+            for (const char *p = "null"; *p; p++) if (putc_app(buf, len, cap, *p) != 0) return -1;
+            return 0;
+        case DSSCC_JSON_BOOL: {
+            const char *text = value->boolean ? "true" : "false";
+            for (const char *p = text; *p; p++) if (putc_app(buf, len, cap, *p) != 0) return -1;
+            return 0;
+        }
+        case DSSCC_JSON_NUMBER: {
+            const char *raw = value->string;
+            if (raw) {
+                for (const char *p = raw; *p; p++) if (putc_app(buf, len, cap, *p) != 0) return -1;
+                return 0;
+            }
+            char num[40];
+            snprintf(num, sizeof(num), "%.17g", value->number);
+            for (const char *p = num; *p; p++) if (putc_app(buf, len, cap, *p) != 0) return -1;
+            return 0;
+        }
+        case DSSCC_JSON_STRING:
+            return dsscc_json_escape_append(buf, len, cap, value->string ? value->string : "");
+        case DSSCC_JSON_ARRAY: {
+            if (putc_app(buf, len, cap, '[') != 0) return -1;
+            for (size_t i = 0; i < value->len; i++) {
+                if (i && putc_app(buf, len, cap, ',') != 0) return -1;
+                if (stringify_append(value->items[i], buf, len, cap) != 0) return -1;
+            }
+            return putc_app(buf, len, cap, ']');
+        }
+        case DSSCC_JSON_OBJECT: {
+            if (putc_app(buf, len, cap, '{') != 0) return -1;
+            for (size_t i = 0; i < value->len; i++) {
+                if (i && putc_app(buf, len, cap, ',') != 0) return -1;
+                if (dsscc_json_escape_append(buf, len, cap, value->keys[i] ? value->keys[i] : "") != 0) return -1;
+                if (putc_app(buf, len, cap, ':') != 0) return -1;
+                if (stringify_append(value->items[i], buf, len, cap) != 0) return -1;
+            }
+            return putc_app(buf, len, cap, '}');
+        }
+    }
+    return -1;
+}
+
+char *dsscc_json_stringify(const DssccJson *value) {
+    char *buf = NULL;
+    size_t len = 0, cap = 0;
+    if (stringify_append(value, &buf, &len, &cap) != 0) {
+        free(buf);
+        return NULL;
+    }
+    if (!buf) {
+        buf = malloc(1);
+        if (!buf) return NULL;
+    }
+    buf[len] = '\0';
+    return buf;
+}
+
+DssccJson *dsscc_json_new(DssccJsonType type) {
+    DssccJson *value = calloc(1, sizeof(DssccJson));
+    if (value) value->type = type;
+    return value;
+}
+
+DssccJson *dsscc_json_new_string(const char *text) {
+    DssccJson *value = dsscc_json_new(DSSCC_JSON_STRING);
+    if (!value) return NULL;
+    size_t n = strlen(text ? text : "") + 1;
+    value->string = malloc(n);
+    if (!value->string) { free(value); return NULL; }
+    memcpy(value->string, text ? text : "", n);
+    return value;
+}
+
+DssccJson *dsscc_json_new_number(double number) {
+    DssccJson *value = dsscc_json_new(DSSCC_JSON_NUMBER);
+    if (!value) return NULL;
+    value->number = number;
+    char buf[40];
+    snprintf(buf, sizeof(buf), "%.17g", number);
+    size_t n = strlen(buf) + 1;
+    value->string = malloc(n);
+    if (!value->string) { free(value); return NULL; }
+    memcpy(value->string, buf, n);
+    return value;
+}
+
+DssccJson *dsscc_json_new_bool(int boolean) {
+    DssccJson *value = dsscc_json_new(DSSCC_JSON_BOOL);
+    if (value) value->boolean = boolean ? 1 : 0;
+    return value;
+}
+
+int dsscc_json_object_set(DssccJson *object, const char *key, DssccJson *value) {
+    if (!object || object->type != DSSCC_JSON_OBJECT || !key || !value) {
+        dsscc_json_free(value);
+        return -1;
+    }
+    for (size_t i = 0; i < object->len; i++) {
+        if (object->keys[i] && strcmp(object->keys[i], key) == 0) {
+            dsscc_json_free(object->items[i]);
+            object->items[i] = value;
+            return 0;
+        }
+    }
+    if (object->len == object->cap) {
+        size_t new_cap = object->cap ? object->cap * 2 : 8;
+        DssccJson **items = realloc(object->items, new_cap * sizeof(*items));
+        if (!items) { dsscc_json_free(value); return -1; }
+        object->items = items;
+        char **keys = realloc(object->keys, new_cap * sizeof(*keys));
+        if (!keys) { dsscc_json_free(value); return -1; }
+        object->keys = keys;
+        object->cap = new_cap;
+    }
+    size_t n = strlen(key) + 1;
+    char *key_copy = malloc(n);
+    if (!key_copy) { dsscc_json_free(value); return -1; }
+    memcpy(key_copy, key, n);
+    object->keys[object->len] = key_copy;
+    object->items[object->len] = value;
+    object->len++;
+    return 0;
+}
+
+int dsscc_json_array_push(DssccJson *array, DssccJson *value) {
+    if (!array || array->type != DSSCC_JSON_ARRAY || !value) {
+        dsscc_json_free(value);
+        return -1;
+    }
+    if (array->len == array->cap) {
+        size_t new_cap = array->cap ? array->cap * 2 : 8;
+        DssccJson **items = realloc(array->items, new_cap * sizeof(*items));
+        if (!items) { dsscc_json_free(value); return -1; }
+        array->items = items;
+        array->cap = new_cap;
+    }
+    array->items[array->len++] = value;
+    return 0;
 }
