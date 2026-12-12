@@ -7,6 +7,8 @@ import os
 import re
 import struct
 import sys
+import tempfile
+import time
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -16,9 +18,10 @@ from itertools import chain
 from pathlib import Path
 from typing import Iterable
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageChops, ImageOps
 from json_cache import write_json_atomic
 from rom_matching import strip_nointro_tags
+from thumbnail_image_data import is_valid_kernel_thumbnail_file
 
 
 LIBRETRO_API = (
@@ -36,7 +39,8 @@ TITLE_FILE_EXTENSIONS = {
     ".gba", ".agb", ".bin", ".mb", ".gb", ".gbc", ".nes", ".sms",
     ".gg", ".sg", ".pce", ".ngp", ".ngc", ".ngpc", ".ws", ".wsc",
     ".rom", ".sv", ".z80", ".col", ".arc", ".sc", ".scv", ".a26",
-    ".png", ".jpg", ".jpeg", ".bmp", ".webp",
+    ".zip", ".7z", ".smc", ".sfc", ".n64", ".z64", ".v64",
+    ".png", ".jpg", ".jpeg", ".bmp", ".webp", ".gif", ".tif", ".tiff", ".avif",
 }
 MAX_OUTPUT_DIMENSION = 4096
 MAX_OUTPUT_PIXELS = 16_000_000
@@ -121,14 +125,24 @@ def clean_title(value: str) -> str:
     # safe to apply repeatedly to an already-cleaned title.
     value = title_filename(value)
     value = strip_nointro_tags(value, preserve_regions=False)
-    value = re.sub(r"\b(Rev|Beta|Proto|Demo|Hack|Fixed|Trashman)\b.*", " ", value, flags=re.I)
+    # Only strip a trailing variant suffix ("Game - Beta 2"); a variant word
+    # inside a legitimate title ("Demo Derby", "The Beta Test") is kept.
+    value = re.sub(
+        r"[\s\-_]+(?:Rev|Prototype|Proto|Beta|Demo|Hack|Fixed|Trashman)\b"
+        r"(?:[\s\-_]*(?:\d+|[A-Za-z](?![A-Za-z])\d*|v\d+(?:\.\d+)*|version|rev|beta|proto|prototype|demo|sample|alpha|hack|fixed|trashman))*\s*$",
+        " ",
+        value,
+        flags=re.I,
+    )
     value = value.replace("_", " ")
     value = re.sub(r"\s+", " ", value)
     return value.strip(" -_.")
 
 
 def _title_match_text(value: str) -> str:
-    value = clean_title(value).lower()
+    # casefold (not lower) so "ß" becomes "ss"; NFKD + combining-mark removal
+    # strips accents while keeping non-Latin letters (e.g. CJK titles).
+    value = clean_title(value).casefold()
     value = unicodedata.normalize("NFKD", value)
     value = "".join(
         character for character in value if not unicodedata.combining(character)
@@ -143,27 +157,55 @@ def _title_match_text(value: str) -> str:
 
 def normalize_for_match(value: str) -> str:
     value = _title_match_text(value)
-    value = re.sub(r"[^a-z0-9]+", "", value)
-    return value
+    value = re.sub(r"[^\w]+", "", value, flags=re.UNICODE)
+    return value.replace("_", "")
 
 
 def tokens_for_match(value: str) -> set[str]:
     value = _title_match_text(value)
-    return set(re.findall(r"[a-z0-9]+", value))
+    return set(re.findall(r"[^\W_]+", value, flags=re.UNICODE))
+
+
+_REGION_ALIASES = {
+    "usa": "usa",
+    "us": "usa",
+    "europe": "europe",
+    "eu": "europe",
+    "uk": "europe",
+    "japan": "japan",
+    "jp": "japan",
+    "australia": "australia",
+    "france": "france",
+    "germany": "germany",
+    "spain": "spain",
+    "italy": "italy",
+    "brazil": "brazil",
+    "korea": "korea",
+    "canada": "canada",
+    "china": "china",
+    "asia": "asia",
+    "world": "world",
+}
 
 
 def region_tokens(value: str) -> set[str]:
-    regions = {
-        "usa",
-        "europe",
-        "japan",
-        "australia",
-        "france",
-        "germany",
-        "spain",
-        "italy",
-    }
-    return set(re.findall(r"[a-z0-9]+", value.lower())) & regions
+    tokens = set(re.findall(r"[^\W_]+", str(value).casefold(), flags=re.UNICODE))
+    regions = {_REGION_ALIASES[token] for token in tokens & _REGION_ALIASES.keys()}
+    if "world" in regions:
+        # A "World" release covers the major regions rather than conflicting
+        # with all of them.
+        regions |= {"usa", "europe", "japan"}
+    return regions
+
+
+def _retry_sleep(exc: BaseException, attempt: int) -> float:
+    retry_after = getattr(exc, "headers", None)
+    if retry_after is not None:
+        try:
+            return max(0.0, min(5.0, float(retry_after.get("Retry-After", ""))))
+        except (TypeError, ValueError):
+            pass
+    return 0.5 * (2 ** attempt)
 
 
 def http_get(url: str) -> bytes:
@@ -174,8 +216,19 @@ def http_get(url: str) -> bytes:
             "Accept": "application/vnd.github+json,*/*",
         },
     )
-    with urllib.request.urlopen(request, timeout=30) as response:
-        data = response.read(MAX_HTTP_RESPONSE_BYTES + 1)
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                data = response.read(MAX_HTTP_RESPONSE_BYTES + 1)
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (429, 500, 502, 503, 504) or attempt == 2:
+                raise
+            time.sleep(_retry_sleep(exc, attempt))
+        except (urllib.error.URLError, TimeoutError, OSError):
+            if attempt == 2:
+                raise
+            time.sleep(_retry_sleep(exc, attempt))
     if len(data) > MAX_HTTP_RESPONSE_BYTES:
         raise ValueError("The HTTP response exceeds the 25 MiB download limit.")
     return data
@@ -209,11 +262,8 @@ def load_libretro_index(cache_path: Path, refresh: bool = False) -> list[str]:
     return names
 
 
-def title_match_score(raw_query: str, candidate: str) -> float:
-    query_tokens = tokens_for_match(raw_query)
-    candidate_tokens = tokens_for_match(candidate)
-    query_regions = region_tokens(raw_query)
-    candidate_regions = region_tokens(candidate)
+def _score_from_stats(query_tokens, candidate_tokens, query_regions, candidate_regions,
+                      query_normalized, candidate_normalized) -> float:
     overlap = query_tokens & candidate_tokens
     if not query_tokens or not candidate_tokens or not overlap:
         return 0.0
@@ -223,11 +273,22 @@ def title_match_score(raw_query: str, candidate: str) -> float:
         score += 0.6
     elif query_regions and candidate_regions and not (query_regions & candidate_regions):
         score -= 0.2
-    if normalize_for_match(raw_query) in normalize_for_match(candidate):
+    if query_normalized and query_normalized in candidate_normalized:
         score += 0.5
     if candidate_tokens <= query_tokens:
         score += 0.25
     return score
+
+
+def title_match_score(raw_query: str, candidate: str) -> float:
+    return _score_from_stats(
+        tokens_for_match(raw_query),
+        tokens_for_match(candidate),
+        region_tokens(raw_query),
+        region_tokens(candidate),
+        normalize_for_match(raw_query),
+        normalize_for_match(candidate),
+    )
 
 
 SEARCH_IGNORED_TITLE_TOKENS = {
@@ -249,31 +310,36 @@ def title_search_compatible(raw_query: str, candidate: str) -> bool:
     It stops a regional/unlicensed variant like "Tetris (USA) (Tengen) (Unl)"
     from supplying artwork for plain "Tetris (USA)" and vice versa.
     """
+    # Single-character tokens are kept: they are often the only thing that
+    # distinguishes sequels ("Tetris 2" vs "Tetris", "Pokemon X" vs "Y").
     query_tokens = {
         token
         for token in tokens_for_match(raw_query)
-        if token not in SEARCH_IGNORED_TITLE_TOKENS and len(token) > 1
+        if token not in SEARCH_IGNORED_TITLE_TOKENS
     }
     candidate_tokens = {
         token
         for token in tokens_for_match(candidate)
-        if token not in SEARCH_IGNORED_TITLE_TOKENS and len(token) > 1
+        if token not in SEARCH_IGNORED_TITLE_TOKENS
     }
+    return _compatible_from_stats(
+        query_tokens, candidate_tokens,
+        normalize_for_match(raw_query), normalize_for_match(candidate),
+    )
+
+
+def _compatible_from_stats(query_tokens, candidate_tokens,
+                           normalized_query, normalized_candidate) -> bool:
     if not query_tokens or not candidate_tokens:
         return False
     if query_tokens == candidate_tokens:
         return True
-
-    normalized_query = normalize_for_match(raw_query)
-    normalized_candidate = normalize_for_match(candidate)
-    if normalized_query == normalized_candidate:
+    if normalized_query and normalized_query == normalized_candidate:
         return True
-
     if normalized_query and normalized_candidate.startswith(normalized_query):
         suffix = normalized_candidate[len(normalized_query):]
-        suffix_tokens = set(re.findall(r"[a-z0-9]+", suffix.lower()))
+        suffix_tokens = set(re.findall(r"[^\W_]+", suffix.casefold(), flags=re.UNICODE))
         return bool(suffix_tokens) and suffix_tokens <= SEARCH_IGNORED_TITLE_TOKENS
-
     return False
 
 
@@ -284,41 +350,79 @@ def regions_conflict(raw_query: str, candidate: str) -> bool:
 
 
 def _choose_exact_candidate(raw_query: str, names: list[str]) -> str:
-    """Prefer a matching-region filename when several normalize to one title."""
+    """Prefer a matching-region filename when several normalize to one title.
+
+    Penalties: matching region 0, unmarked candidate 1, conflicting region 2.
+    """
     query_regions = region_tokens(raw_query)
 
     def preference(name: str) -> int:
         candidate_regions = region_tokens(name)
         if query_regions and candidate_regions:
-            return 0 if query_regions & candidate_regions else 1
+            return 0 if query_regions & candidate_regions else 2
+        if query_regions:
+            return 1
         return 0
 
     return min(names, key=preference)
 
 
-def find_boxart_name(rom: RomInfo, index: Iterable[str]) -> str | None:
-    candidates = [(normalize_for_match(name), name) for name in index]
+def precompute_name_index(index: Iterable[str]) -> list[tuple]:
+    """Normalized/token stats for an artwork name index, computed once.
+
+    Entries are ``(normalized, name, tokens, content_tokens, regions)`` and
+    can be passed to :func:`find_boxart_name` to avoid re-normalizing the
+    whole index for every ROM.
+    """
+    entries = []
+    for name in index:
+        tokens = tokens_for_match(name)
+        entries.append((
+            normalize_for_match(name),
+            name,
+            tokens,
+            {token for token in tokens if token not in SEARCH_IGNORED_TITLE_TOKENS},
+            region_tokens(name),
+        ))
+    return entries
+
+
+def find_boxart_name(rom: RomInfo, index: Iterable[str],
+                     precomputed: list[tuple] | None = None) -> str | None:
+    candidates = precomputed if precomputed is not None else precompute_name_index(index)
 
     for raw_query in (rom.path.name, rom.title):
         query = normalize_for_match(raw_query)
         if not query:
             continue
-        exact = [name for normalized, name in candidates if normalized == query]
+        exact = [name for normalized, name, *_rest in candidates if normalized == query]
         if exact:
             return _choose_exact_candidate(raw_query, exact)
 
     best_score = 0.0
     best_name: str | None = None
     for raw_query in (rom.path.name, rom.title):
-        if not tokens_for_match(raw_query):
+        query_tokens = tokens_for_match(raw_query)
+        if not query_tokens:
             continue
+        query_content = {
+            token for token in query_tokens
+            if token not in SEARCH_IGNORED_TITLE_TOKENS
+        }
+        query_normalized = normalize_for_match(raw_query)
+        query_regions = region_tokens(raw_query)
 
-        for _, name in candidates:
-            if not title_search_compatible(raw_query, name):
+        for normalized, name, cand_tokens, cand_content, cand_regions in candidates:
+            if not _compatible_from_stats(
+                query_content, cand_content, query_normalized, normalized
+            ):
                 continue
-            if regions_conflict(raw_query, name):
+            if query_regions and cand_regions and not (query_regions & cand_regions):
                 continue
-            score = title_match_score(raw_query, name)
+            score = _score_from_stats(
+                query_tokens, cand_tokens, query_regions, cand_regions,
+                query_normalized, normalized,
+            )
 
             if score > best_score:
                 best_score = score
@@ -353,27 +457,41 @@ def prepare_image(
     fit: str,
     centering: tuple[float, float],
 ) -> Image.Image:
-    with Image.open(io.BytesIO(image_data)) as image:
+    with Image.open(io.BytesIO(image_data)) as opened:
+        image = ImageOps.exif_transpose(opened)
         if image.width * image.height > MAX_SOURCE_PIXELS:
             raise ValueError(
                 f"Source images cannot exceed {MAX_SOURCE_PIXELS:,} pixels."
             )
+        # Preserve alpha so the BMP writer can emit the DST1 transparency
+        # marker; opaque sources stay RGB and produce legacy unmarked BMPs.
+        has_alpha = "A" in image.getbands() or (
+            image.mode == "P" and "transparency" in image.info
+        )
+        image = image.convert("RGBA" if has_alpha else "RGB")
         if width is None:
             ratio = height / image.height
             scaled_width = max(1, round(image.width * ratio))
             validate_output_size(scaled_width, height)
-            image = image.convert("RGB")
             return image.resize((scaled_width, height), Image.Resampling.LANCZOS)
 
         validate_output_size(width, height)
-        image = image.convert("RGB")
         size = (width, height)
         if fit == "contain":
-            return ImageOps.pad(image, size, method=Image.Resampling.LANCZOS, color=(0, 0, 0))
+            pad_color = (0, 0, 0, 0) if has_alpha else (0, 0, 0)
+            return ImageOps.pad(image, size, method=Image.Resampling.LANCZOS, color=pad_color)
         return ImageOps.fit(image, size, method=Image.Resampling.LANCZOS, centering=centering)
 
 
 TRANSPARENT_THUMBNAIL_MARKER = b"DST1"
+
+# Point-operation lookup tables for BGR555 packing in write_ezflash_bmp.
+_LUT_RED5 = tuple(value >> 3 for value in range(256))
+_LUT_GREEN_LOW = tuple(((value >> 3) & 7) << 5 for value in range(256))
+_LUT_GREEN_HIGH = tuple(value >> 6 for value in range(256))
+_LUT_BLUE_HIGH = tuple((value >> 3) << 2 for value in range(256))
+_LUT_OPAQUE = tuple(255 if value >= 128 else 0 for value in range(256))
+_LUT_LT8 = tuple(255 if value < 8 else 0 for value in range(256))
 
 
 def write_ezflash_bmp(image: Image.Image, path: Path, *, mark_transparency: bool | None = None) -> None:
@@ -388,10 +506,9 @@ def write_ezflash_bmp(image: Image.Image, path: Path, *, mark_transparency: bool
     """
     width, height = image.size
     validate_output_size(width, height)
+    rgba = image.convert("RGBA")
     if mark_transparency is None:
-        mark_transparency = False
-        if "A" in image.getbands():
-            mark_transparency = image.getchannel("A").getextrema()[0] < 128
+        mark_transparency = rgba.getchannel("A").getextrema()[0] < 128
     row_bytes = width * 2
     padding = (4 - row_bytes % 4) % 4
     pixel_data_size = (row_bytes + padding) * height
@@ -421,28 +538,56 @@ def write_ezflash_bmp(image: Image.Image, path: Path, *, mark_transparency: bool
         )
     )
 
-    pixels = bytearray()
-    for y in range(height):
-        for pixel in (image.getpixel((x, y)) for x in range(width)):
-            if len(pixel) >= 4 and pixel[3] < 128:
-                # The DS Style kernel uses RGB555 word 0 (pure black) as the
-                # color-key transparent pixel in generated thumbnail BMPs.
-                gba_bgr555 = 0x0000
-            else:
-                r, g, b = pixel[:3]
-                red5, green5, blue5 = r >> 3, g >> 3, b >> 3
-                # Because RGB555 discards the low three bits, e.g. #010101
-                # would also encode as the transparent zero word. Lift those
-                # visible near-black pixels to RGB555 (1,1,1), i.e. #080808.
-                if red5 == 0 and green5 == 0 and blue5 == 0:
-                    red5 = green5 = blue5 = 1
-                gba_bgr555 = (blue5 << 10) | (green5 << 5) | red5
-            pixels.extend(struct.pack("<H", gba_bgr555))
-        if padding:
-            pixels.extend(b"\0" * padding)
+    # Pack BGR555 with whole-image channel operations instead of a per-pixel
+    # Python loop. The bit fields are disjoint, so addition combines them
+    # exactly like OR. Transparent pixels (alpha < 128) become word 0, which
+    # the kernel treats as transparent only in DST1-marked files; opaque
+    # near-black pixels are lifted to RGB555 (1,1,1) so they stay visible.
+    red, green, blue, alpha = rgba.split()
+    low = ImageChops.add(
+        red.point(_LUT_RED5),
+        green.point(_LUT_GREEN_LOW),
+    )
+    high = ImageChops.add(
+        blue.point(_LUT_BLUE_HIGH),
+        green.point(_LUT_GREEN_HIGH),
+    )
+    opaque = alpha.point(_LUT_OPAQUE)
+    low = ImageChops.multiply(low, opaque)
+    high = ImageChops.multiply(high, opaque)
+    near_black = ImageChops.multiply(
+        ImageChops.multiply(red.point(_LUT_LT8), green.point(_LUT_LT8)),
+        ImageChops.multiply(blue.point(_LUT_LT8), opaque),
+    )
+    low = ImageChops.composite(Image.new("L", (width, height), 33), low, near_black)
+    high = ImageChops.composite(Image.new("L", (width, height), 4), high, near_black)
+
+    packed = bytearray(width * height * 2)
+    packed[0::2] = low.tobytes()
+    packed[1::2] = high.tobytes()
+    if padding:
+        pixels = b"".join(
+            bytes(packed[y * row_bytes:(y + 1) * row_bytes]) + b"\0" * padding
+            for y in range(height)
+        )
+    else:
+        pixels = bytes(packed)
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(bytes(header) + bytes(pixels))
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.stem}.", suffix=".tmp.bmp", dir=path.parent
+    )
+    try:
+        with os.fdopen(descriptor, "wb") as output:
+            output.write(bytes(header))
+            output.write(pixels)
+        os.replace(temporary_name, path)
+    except BaseException:
+        try:
+            os.unlink(temporary_name)
+        except OSError:
+            pass
+        raise
 
 
 def iter_gba_files(paths: Iterable[Path]) -> Iterable[Path]:
@@ -525,6 +670,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Could not load online box-art index: {exc}", file=sys.stderr)
         return 2
 
+    name_index = precompute_name_index(index)
+
     made = 0
     missed = 0
     for rom_path in chain((first_rom_path,), rom_paths):
@@ -536,11 +683,14 @@ def main(argv: list[str] | None = None) -> int:
             continue
 
         out_path = output_path_for_code(output_root, rom.code)
-        if out_path.exists() and not args.overwrite:
+        if out_path.exists() and not args.overwrite and (
+            args.width is None
+            or is_valid_kernel_thumbnail_file(out_path, (args.width, args.height))
+        ):
             print(f"exists: {rom.path.name} -> {out_path}")
             continue
 
-        art_name = find_boxart_name(rom, index)
+        art_name = find_boxart_name(rom, index, name_index)
         if not art_name:
             print(f"miss: {rom.path.name} ({rom.code})")
             missed += 1
@@ -551,7 +701,7 @@ def main(argv: list[str] | None = None) -> int:
             image_data = http_get(LIBRETRO_RAW.format(name=url_name))
             image = prepare_image(image_data, args.width, args.height, args.fit, (0.0, 0.5))
             write_ezflash_bmp(image, out_path)
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
             print(f"fail: {rom.path.name} ({rom.code}): {exc}")
             missed += 1
             continue

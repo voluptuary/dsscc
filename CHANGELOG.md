@@ -1,5 +1,14 @@
 # Changelog
 
+## v2.0.10 - Artwork matching correctness and scraping performance
+
+- Fixed sequel artwork cross-matching by keeping single-character and digit title tokens, and fixed converter exact-match ranking that preferred beta releases over matching retail art.
+- Fixed IGDB and ScreenScraper accepting wrong games from fuzzy results, preferred IGDB cover art over other artworks, and refreshed IGDB tokens on 401 responses.
+- Fixed local-pack and SD-scan region selection (unlabeled art no longer tied with conflicting regions), legitimate titles containing words such as Beta/Demo, and non-Latin titles collapsing to empty match keys.
+- Preserved artwork transparency through CLI preparation and wide-crop paths so DST1-marked BMPs are emitted correctly, and validated generated BMPs against the DS Style kernel's marked-artwork parser.
+- Sped up artwork matching with precomputed name/token indexes, removed the duplicate SD directory walk and repeated image validations, added local exact-match probing for complete entries, negative caching for provider failures, bounded retries with backoff, and automatic Libretro index refresh with stale-cache fallback.
+- Added SD scan cancellation, made settings and BMP writes atomic, stopped Libretro download fallbacks from poisoning the Libretro cache, and hardened provider redirects and malformed-response handling.
+
 ## v2.0.9 - SG-1000/SC-3000 and ColecoVision scanning
 
 - Added SC-3000 (`.sc`) as its own system alongside SG-1000 (`.sg`), each scoped to its own extension while sharing the SG-1000 artwork repository and provider platforms, and completed SG-1000, SC-3000, and ColecoVision (`.col`) local-pack console folder support.

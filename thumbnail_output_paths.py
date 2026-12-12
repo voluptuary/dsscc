@@ -4,7 +4,20 @@ Mirrored artwork follows the ROM's relative path below the selected SD root.
 These helpers intentionally avoid platform-specific path interpretation for the
 stored relative ROM path, which is serialized with POSIX separators.
 """
+import re
 from pathlib import Path, PurePosixPath
+
+_WINDOWS_DEVICE_NAMES = {
+    "con", "prn", "aux", "nul", "conin$", "conout$",
+}
+
+
+def _is_windows_device_name(part: str) -> bool:
+    base = part.split(".", 1)[0].strip().casefold()
+    return bool(
+        base in _WINDOWS_DEVICE_NAMES
+        or re.fullmatch(r"(?:com|lpt)[1-9]", base)
+    )
 
 
 def mirrored_thumbnail_path(
@@ -29,7 +42,8 @@ def mirrored_thumbnail_path(
         not relative.parts
         or relative.is_absolute()
         or any(part in ("", ".", "..") for part in relative.parts)
-        or (relative.parts and ":" in relative.parts[0])
+        or any(":" in part for part in relative.parts)
+        or any(_is_windows_device_name(part) for part in relative.parts)
     ):
         raise ValueError(f"Unsafe relative ROM path: {relative_rom_path!r}")
 

@@ -53,12 +53,17 @@ from goomba_save_converter import (
 )
 
 from ezflash_gba_thumbs import (
+    _compatible_from_stats,
+    _retry_sleep,
+    _score_from_stats,
     app_dir,
     clean_title,
     find_boxart_name,
     http_get,
     normalize_for_match,
     output_path_for_code,
+    precompute_name_index,
+    region_tokens,
     title_match_score,
     title_filename,
     tokens_for_match,
@@ -461,8 +466,53 @@ class _ProviderImageRedirectHandler(urllib.request.HTTPRedirectHandler):
         self.provider = provider
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # Resolve relative Location values against the request URL before
+        # validating, so legitimate same-host redirects are not rejected.
+        newurl = urllib.parse.urljoin(req.full_url, newurl)
         _validate_provider_image_url(newurl, self.provider)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class _StripAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Drop Authorization/Cookie headers when a redirect crosses origins."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_request = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_request is None:
+            return None
+        def _origin(url: str) -> tuple:
+            parsed = urllib.parse.urlsplit(url)
+            return (
+                parsed.scheme.casefold(),
+                (parsed.hostname or "").casefold(),
+                parsed.port or (443 if parsed.scheme.casefold() == "https" else 80),
+            )
+
+        if _origin(req.full_url) != _origin(newurl):
+            for header_dict in (new_request.headers, new_request.unredirected_hdrs):
+                for key in list(header_dict):
+                    if key.casefold() in ("authorization", "cookie"):
+                        del header_dict[key]
+        return new_request
+
+
+_RETRYABLE_HTTP_CODES = (429, 500, 502, 503, 504)
+
+
+def _open_with_retry(opener, request):
+    """Open *request* with bounded retries on transient HTTP/network errors."""
+    for attempt in range(3):
+        try:
+            return opener.open(request, timeout=30)
+        except urllib.error.HTTPError as exc:
+            if exc.code not in _RETRYABLE_HTTP_CODES or attempt == 2:
+                raise
+            time.sleep(_retry_sleep(exc, attempt))
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            if attempt == 2:
+                raise
+            time.sleep(_retry_sleep(exc, attempt))
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 def libretro_repo(system: str) -> str:
@@ -499,8 +549,9 @@ def _read_provider_json_response(response) -> object:
 
 def request_json(url: str, headers: dict[str, str] | None = None) -> dict:
     request = urllib.request.Request(url, headers=headers or WEB_HEADERS)
+    opener = urllib.request.build_opener(_StripAuthRedirectHandler())
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
+        with _open_with_retry(opener, request) as response:
             return _read_provider_json_response(response)
     except urllib.error.HTTPError as exc:
         if exc.code == 403:
@@ -550,8 +601,9 @@ def format_hash_lookup_error_lines(unmatched_games: list[dict], detail_limit: in
 
 def post_json(url: str, body: str, headers: dict[str, str]) -> list | dict:
     request = urllib.request.Request(url, data=body.encode("utf-8"), headers=headers, method="POST")
+    opener = urllib.request.build_opener(_StripAuthRedirectHandler())
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
+        with _open_with_retry(opener, request) as response:
             return _read_provider_json_response(response)
     except urllib.error.HTTPError as exc:
         if exc.code == 403:
@@ -571,8 +623,9 @@ def post_form_json(url: str, fields: dict[str, str]) -> dict:
         },
         method="POST",
     )
+    opener = urllib.request.build_opener(_StripAuthRedirectHandler())
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
+        with _open_with_retry(opener, request) as response:
             payload = _read_provider_json_response(response)
     except urllib.error.HTTPError as exc:
         if exc.code in (400, 401, 403):
@@ -586,10 +639,21 @@ def post_form_json(url: str, fields: dict[str, str]) -> dict:
 def fetch_bytes(url: str, provider: str, headers: dict[str, str] | None = None) -> bytes:
     _validate_provider_image_url(url, provider)
     request = urllib.request.Request(url, headers=headers or WEB_HEADERS)
+    opener = urllib.request.build_opener(_ProviderImageRedirectHandler(provider))
     try:
-        opener = urllib.request.build_opener(_ProviderImageRedirectHandler(provider))
-        with opener.open(request, timeout=30) as response:
-            data = response.read(MAX_REMOTE_IMAGE_BYTES + 1)
+        for attempt in range(3):
+            try:
+                with opener.open(request, timeout=30) as response:
+                    data = response.read(MAX_REMOTE_IMAGE_BYTES + 1)
+                break
+            except urllib.error.HTTPError as exc:
+                if exc.code not in _RETRYABLE_HTTP_CODES or attempt == 2:
+                    raise
+                time.sleep(_retry_sleep(exc, attempt))
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                if attempt == 2:
+                    raise
+                time.sleep(_retry_sleep(exc, attempt))
         if len(data) > MAX_REMOTE_IMAGE_BYTES:
             raise ValueError("The image response exceeds the 25 MiB download limit.")
         return data
@@ -610,28 +674,37 @@ def read_local_art_data(path: Path) -> bytes:
 
 
 def title_regions(title: str) -> set[str]:
-    # Region names count only as complete words, avoiding titles such as
-    # "Europeans" or "Japanese Garden" being treated as regional releases.
+    # Full region names count as complete words anywhere, avoiding titles
+    # such as "Europeans" or "Japanese Garden". Abbreviations (us/eu/jp) and
+    # "world" only count inside ()/[] tags, so ordinary title words like
+    # "Among Us" or "World Heroes" are not mistaken for regions.
     value = str(title or "").casefold()
+    tagged = " ".join(
+        paren or bracket
+        for paren, bracket in re.findall(r"\(([^()]*)\)|\[([^\]]*)\]", value)
+    )
     regions: set[str] = set()
-    if re.search(r"\b(?:usa|us)\b", value):
+    if re.search(r"\busa\b", value) or re.search(r"\bus\b", tagged):
         regions.add("USA")
-    if re.search(r"\b(?:europe|eu)\b", value):
+    if re.search(r"\beurope\b", value) or re.search(r"\b(?:eu|uk)\b", tagged):
         regions.add("Europe")
-    if re.search(r"\b(?:japan|jp)\b", value):
+    if re.search(r"\bjapan\b", value) or re.search(r"\bjp\b", tagged):
         regions.add("Japan")
-    other_markers = ("australia", "world", "china", "korea", "asia", "taiwan", "hong kong")
+    other_markers = ("australia", "china", "korea", "asia", "taiwan", "hong kong")
     if any(re.search(rf"\b{re.escape(marker)}\b", value) for marker in other_markers):
+        regions.add("Other")
+    if re.search(r"\bworld\b", tagged):
         regions.add("Other")
     return regions or {"Other"}
 
 
 def content_tokens(value: str) -> set[str]:
+    # Single-character tokens are meaningful (sequel numbers, "X-Men",
+    # "Pokemon X/Y") and must not be discarded; only stopwords are removed.
     return {
         token
         for token in tokens_for_match(value)
         if token not in SEARCH_IGNORED_TITLE_TOKENS
-        and len(token) > 1
     }
 
 
@@ -684,7 +757,7 @@ def title_search_compatible(query: str, candidate: str) -> bool:
     # "Pokemon - FireRed Version" without letting sequels through.
     if normalized_query and normalized_candidate.startswith(normalized_query):
         suffix = normalized_candidate[len(normalized_query):]
-        suffix_tokens = set(re.findall(r"[a-z0-9]+", suffix.lower()))
+        suffix_tokens = set(re.findall(r"[^\W_]+", suffix.casefold(), flags=re.UNICODE))
         return bool(suffix_tokens) and suffix_tokens <= SEARCH_IGNORED_TITLE_TOKENS
 
     return False
@@ -718,8 +791,9 @@ def variant_rank(title: str) -> int:
         rank += 2
 
     development_variant = re.search(
-        r"\b(?:alpha|beta|proto(?:type)?|demo|sample|preview|unreleased|internal|"
-        r"debug|wip|test(?:\s+(?:build|version|rom))?|development(?:\s+(?:build|version))?|"
+        r"\b(?:alpha|beta|proto(?:type)?|demo|sample|preview|unreleased|"
+        r"internal\s+(?:build|version|demo)|debug\s+(?:build|version|demo)|"
+        r"wip|test\s+(?:build|version|rom)|development(?:\s+(?:build|version))?|"
         r"dev[ -]?build|pre[ -]?release|work[ -]?in[ -]?progress)\b",
         value,
     )
@@ -795,28 +869,55 @@ def provider_key(provider: str) -> str:
     return provider
 
 
+LIBRETRO_INDEX_MAX_AGE_SECONDS = 30 * 24 * 60 * 60
+
+
 def load_libretro_source_index(
     cache_path: Path,
     folder: str,
     system: str = DEFAULT_SYSTEM,
     refresh: bool = False,
+    _tree_cache: dict | None = None,
 ) -> list[str]:
-    if cache_path.exists() and not refresh:
+    cached_names: list[str] | None = None
+    if cache_path.exists():
         try:
-            cached_names = json.loads(cache_path.read_text(encoding="utf-8"))
-            if isinstance(cached_names, list) and cached_names and all(
-                isinstance(name, str) and name.lower().endswith(".png") for name in cached_names
+            loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, list) and loaded and all(
+                isinstance(name, str) and name.lower().endswith(".png") for name in loaded
             ):
-                return cached_names
+                cached_names = loaded
         except (OSError, ValueError, TypeError):
-            pass
-    data = json.loads(http_get(libretro_tree_url(system)).decode("utf-8"))
-    if not isinstance(data, dict) or not isinstance(data.get("tree"), list):
-        raise ValueError("Libretro returned an invalid thumbnail index")
+            cached_names = None
+    if cached_names is not None and not refresh:
+        try:
+            age = time.time() - cache_path.stat().st_mtime
+        except OSError:
+            age = 0
+        if age < LIBRETRO_INDEX_MAX_AGE_SECONDS:
+            return cached_names
+        # Stale cache: refresh below, but fall back to it if the fetch fails.
+    repo = libretro_repo(system)
+    tree = _tree_cache.get(repo) if _tree_cache is not None else None
+    try:
+        if tree is None:
+            data = json.loads(http_get(libretro_tree_url(system)).decode("utf-8"))
+            if not isinstance(data, dict) or not isinstance(data.get("tree"), list):
+                raise ValueError("Libretro returned an invalid thumbnail index")
+            if data.get("truncated"):
+                raise ValueError("Libretro returned a truncated thumbnail index")
+            tree = data["tree"]
+            if _tree_cache is not None:
+                _tree_cache.clear()
+                _tree_cache[repo] = tree
+    except Exception:
+        if cached_names is not None:
+            return cached_names
+        raise
     prefix = f"{folder}/"
     names = sorted(
         Path(item["path"]).name
-        for item in data.get("tree", [])
+        for item in tree
         if isinstance(item, dict)
         and isinstance(item.get("path"), str)
         and item["path"].startswith(prefix)
@@ -829,11 +930,16 @@ def load_libretro_source_index(
 
 
 def read_gba_header(path: Path) -> tuple[str, str]:
-    data = path.read_bytes()[:GBA_HEADER_MIN_SIZE]
-    if len(data) < GBA_HEADER_MIN_SIZE:
+    # Seek directly to the header fields instead of reading the whole ROM.
+    with Path(path).open("rb") as rom:
+        rom.seek(GBA_TITLE_OFFSET)
+        header = rom.read(GBA_HEADER_MIN_SIZE - GBA_TITLE_OFFSET)
+    if len(header) < GBA_HEADER_MIN_SIZE - GBA_TITLE_OFFSET:
         raise ValueError("This file is too small to be a GBA ROM.")
-    title = data[GBA_TITLE_OFFSET:GBA_CODE_OFFSET].decode("ascii", errors="replace").strip(" \0")
-    code = data[GBA_CODE_OFFSET:GBA_CODE_OFFSET + 4].decode("ascii", errors="replace").strip(" \0")
+    title = header[:GBA_CODE_OFFSET - GBA_TITLE_OFFSET].decode("ascii", errors="replace").strip(" \0")
+    code = header[GBA_CODE_OFFSET - GBA_TITLE_OFFSET:GBA_CODE_OFFSET - GBA_TITLE_OFFSET + 4].decode(
+        "ascii", errors="replace"
+    ).strip(" \0")
     return title, code
 
 
@@ -931,7 +1037,7 @@ class HashLookupError(LookupError):
 class OperationProgressWindow:
     """Small responsive status window for long-running background operations."""
 
-    def __init__(self, parent: tk.Misc, title: str, heading: str):
+    def __init__(self, parent: tk.Misc, title: str, heading: str, cancel_callback=None):
         self.parent = parent
         self.started_at = time.monotonic()
         self._progress_mode = "indeterminate"
@@ -980,7 +1086,11 @@ class OperationProgressWindow:
             self.window,
             textvariable=self.elapsed_var,
             style="Muted.TLabel",
-        ).grid(row=4, column=0, sticky="w", padx=18, pady=(0, 16))
+        ).grid(row=4, column=0, sticky="w", padx=18, pady=(0, 16 if cancel_callback is None else 4))
+        if cancel_callback is not None:
+            ttk.Button(
+                self.window, text="Cancel Scan", command=cancel_callback,
+            ).grid(row=5, column=0, sticky="e", padx=18, pady=(8, 16))
 
         self.window.update_idletasks()
         x = parent.winfo_rootx() + max(0, (parent.winfo_width() - self.window.winfo_width()) // 2)
@@ -1107,24 +1217,40 @@ def canonical_system_name(value: str) -> str:
     return _LEGACY_SYSTEM_NAMES.get(name.casefold(), name)
 
 
+def exact_index_key(value: str) -> str:
+    """Exact-index key that never collapses distinct titles onto ``""``."""
+    return normalize_for_match(value) or title_filename(value).casefold()
+
+
 class Providers:
     def __init__(self, app: "ThumbnailScraperApp"):
         self.app = app
         self.libretro_indexes: dict[tuple[str, str], list[str]] = {}
         self.libretro_direct_indexes: dict[tuple, tuple[dict[str, str], list[str]]] = {}
         self.libretro_sd_indexes: dict[
-            tuple[str, str], tuple[dict[str, str], dict[str, list[str]], list[str]]
+            tuple[str, str], tuple[dict[str, str], dict[str, list[str]], list[str], list]
         ] = {}
+        self._libretro_index_failures: dict[tuple[str, str], tuple[BaseException, float]] = {}
+        self._libretro_tree_cache: dict[str, list] = {}
+        self._libretro_search_stats: dict[tuple, tuple[list, list]] = {}
+        self._libretro_query_cache: dict[tuple, list[str]] = {}
         self.local_art_index = None
         self.local_art_index_root: Path | None = None
         self.local_art_files: list = []
         self.local_art_indexes_by_system: dict[str, dict[str, list]] = {}
         self.local_art_token_indexes_by_system: dict[str, dict[str, list]] = {}
+        self._local_art_tokens_by_path: dict[str, set[str]] = {}
+        self._local_art_data_cache: dict[str, bytes] = {}
         self._igdb_access_token = ""
         self._igdb_token_expires_at = 0.0
         self._igdb_platform_ids: dict[str, int] = {}
         self._igdb_platform_catalog: list[dict] | None = None
+        self._igdb_auth_failure: tuple[BaseException, float] | None = None
+        self._igdb_catalog_failure: tuple[BaseException, float] | None = None
         self._screenscraper_system_records: list[dict] | None = None
+        self._ss_systems_failure: tuple[BaseException, float] | None = None
+        self._tgdb_platforms_memo: dict[str, int] | None = None
+        self._tgdb_platforms_failure: tuple[BaseException, float] | None = None
 
     def search(
         self,
@@ -1132,6 +1258,7 @@ class Providers:
         query: str,
         libretro_source: str | None = None,
         system: str = DEFAULT_SYSTEM,
+        allow_local_priority: bool = True,
     ) -> ProviderResult:
         results = self.search_many(
             provider,
@@ -1139,6 +1266,7 @@ class Providers:
             max_results=1,
             libretro_source=libretro_source,
             system=system,
+            allow_local_priority=allow_local_priority,
         )
         if not results:
             raise LookupError("No artwork found.")
@@ -1151,10 +1279,13 @@ class Providers:
         max_results: int | None = 20,
         libretro_source: str | None = None,
         system: str = DEFAULT_SYSTEM,
+        allow_local_priority: bool = True,
     ) -> list[ProviderResult]:
         provider = provider_key(provider)
         # Optional global preference: matching local art wins before provider lookups.
-        if provider != "Local Pack" and self._local_pack_priority_enabled():
+        # Explicit per-title exceptions pass allow_local_priority=False so the
+        # pinned provider is honored.
+        if allow_local_priority and provider != "Local Pack" and self._local_pack_priority_enabled():
             try:
                 local_results = self.search_local_pack_many(query, max_results, system=system)
                 usable_local = [
@@ -1283,8 +1414,21 @@ class Providers:
     def get_libretro_index(self, system: str, folder: str) -> list[str]:
         key = (system, folder)
         if key not in self.libretro_indexes:
+            failure = self._libretro_index_failures.get(key)
+            if failure is not None and time.monotonic() < failure[1]:
+                raise failure[0]
             cache = libretro_source_cache_path(self.app.base_dir, folder, system)
-            self.libretro_indexes[key] = load_libretro_source_index(cache, folder, system)
+            try:
+                names = load_libretro_source_index(
+                    cache, folder, system, _tree_cache=self._libretro_tree_cache
+                )
+            except Exception as exc:
+                # Negative-cache briefly so a bulk scan cannot re-attempt a
+                # failing index fetch (and its timeout) for every ROM.
+                self._libretro_index_failures[key] = (exc, time.monotonic() + 60)
+                raise
+            self._libretro_index_failures.pop(key, None)
+            self.libretro_indexes[key] = names
         return self.libretro_indexes[key]
 
     def libretro_match_index(self, system: str, folder: str) -> tuple[dict[str, str], list[str]]:
@@ -1305,7 +1449,7 @@ class Providers:
             )
             exact_index: dict[str, str] = {}
             for name in allowed_index:
-                exact_index.setdefault(normalize_for_match(name), name)
+                exact_index.setdefault(exact_index_key(name), name)
             self.libretro_direct_indexes[cache_key] = (exact_index, allowed_index)
         return self.libretro_direct_indexes[cache_key]
 
@@ -1320,19 +1464,21 @@ class Providers:
             literal_index = {title_filename(name).casefold(): name for name in allowed_index}
             exact_groups: dict[str, list[str]] = {}
             for name in allowed_index:
-                exact_groups.setdefault(normalize_for_match(name), []).append(name)
+                exact_groups.setdefault(exact_index_key(name), []).append(name)
+            precomputed = precompute_name_index(allowed_index)
             self.libretro_sd_indexes[cache_key] = (
                 literal_index,
                 exact_groups,
                 allowed_index,
+                precomputed,
             )
-        literal_index, exact_groups, allowed_index = self.libretro_sd_indexes[cache_key]
+        literal_index, exact_groups, allowed_index, precomputed = self.libretro_sd_indexes[cache_key]
         exact_literal = literal_index.get(title_filename(query).casefold())
         # Prefer retail art over an exact beta/prototype/hack filename.
         if exact_literal and variant_rank(exact_literal) == 0:
             return exact_literal
         exact = choose_exact_art_name(
-            query, exact_groups.get(normalize_for_match(query), [])
+            query, exact_groups.get(exact_index_key(query), [])
         ) or exact_literal
         if exact:
             return exact
@@ -1342,7 +1488,29 @@ class Providers:
             (),
             {"path": Path(f"{query}{extension}"), "title": query, "code": "----"},
         )()
-        return find_boxart_name(candidate, allowed_index)
+        return find_boxart_name(candidate, allowed_index, precomputed)
+
+    @staticmethod
+    def _query_stats(value: str) -> tuple:
+        tokens = tokens_for_match(value)
+        return (
+            normalize_for_match(value),
+            tokens,
+            {token for token in tokens if token not in SEARCH_IGNORED_TITLE_TOKENS},
+            region_tokens(value),
+        )
+
+    def _libretro_index_stats(self, system: str, folder: str, index: list[str]) -> list[tuple]:
+        key = (system, folder)
+        cached = self._libretro_search_stats.get(key)
+        if cached is not None and cached[0] is index:
+            return cached[1]
+        stats = []
+        for name in index:
+            normalized, tokens, content, regions = self._query_stats(name)
+            stats.append((name, normalized, tokens, content, regions))
+        self._libretro_search_stats[key] = (index, stats)
+        return stats
 
     def search_libretro_many(
         self,
@@ -1354,22 +1522,32 @@ class Providers:
         folder = LIBRETRO_SOURCE_FOLDERS.get(libretro_source or self.app.preview_libretro_source_var.get(), "Named_Boxarts")
         libretro_index = self.get_libretro_index(system, folder)
         search_queries = self.libretro_search_queries(query) if system == DEFAULT_SYSTEM else [query]
+        index_stats = self._libretro_index_stats(system, folder, libretro_index)
+        query_normalized, query_tokens, query_content, query_regions = self._query_stats(query)
+        alias_stats = [self._query_stats(alias) for alias in search_queries[1:]]
         scored = []
-        for name in libretro_index:
+        for name, normalized_name, cand_tokens, cand_content, cand_regions in index_stats:
             if system == DEFAULT_SYSTEM and not self.app.region_allowed(name):
                 continue
-            score = title_match_score(query, name)
-            include = score >= 2.2 and title_search_compatible(query, name)
-            normalized_name = normalize_for_match(name)
-            for search_query in search_queries[1:]:
-                alias_score = title_match_score(search_query, name)
-                normalized_alias = normalize_for_match(search_query)
-                alias_content = content_tokens(search_query)
-                if not alias_content or not title_search_compatible(search_query, name):
+            score = _score_from_stats(
+                query_tokens, cand_tokens, query_regions, cand_regions,
+                query_normalized, normalized_name,
+            )
+            include = score >= 2.2 and _compatible_from_stats(
+                query_content, cand_content, query_normalized, normalized_name
+            )
+            for alias_normalized, alias_tokens, alias_content, alias_regions in alias_stats:
+                if not alias_content or not _compatible_from_stats(
+                    alias_content, cand_content, alias_normalized, normalized_name
+                ):
                     continue
+                alias_score = _score_from_stats(
+                    alias_tokens, cand_tokens, alias_regions, cand_regions,
+                    alias_normalized, normalized_name,
+                )
                 strong_substring = (
-                    len(normalized_alias) >= 8
-                    and (normalized_alias in normalized_name or normalized_name in normalized_alias)
+                    len(alias_normalized) >= 8
+                    and (alias_normalized in normalized_name or normalized_name in alias_normalized)
                 )
                 if alias_score >= 3.8 or strong_substring:
                     score = max(score, alias_score + 0.2)
@@ -1396,10 +1574,18 @@ class Providers:
                     name,
                 ),
             )
+            allowed_names = set(allowed_index)
+            # find_boxart_name precomputed entries are
+            # (normalized, name, tokens, content, regions).
+            precomputed_subset = [
+                (normalized, name, tokens, content, regions)
+                for name, normalized, tokens, content, regions in index_stats
+                if name in allowed_names
+            ]
             for search_query in search_queries:
                 extension = LIBRETRO_SYSTEMS.get(system, LIBRETRO_SYSTEMS[DEFAULT_SYSTEM])["extensions"][0]
                 fake = type("FakeRom", (), {"path": Path(f"{search_query}{extension}"), "title": search_query, "code": "----"})()
-                art_name = find_boxart_name(fake, allowed_index)
+                art_name = find_boxart_name(fake, allowed_index, precomputed_subset)
                 if art_name:
                     scored = [(99, art_name)]
                     break
@@ -1446,9 +1632,9 @@ class Providers:
         ):
             if not entry.code or not self.app.region_allowed(entry.title):
                 continue
-            art_name = exact_index.get(normalize_for_match(entry.path.name))
+            art_name = exact_index.get(exact_index_key(entry.path.name))
             if not art_name:
-                art_name = exact_index.get(normalize_for_match(entry.title))
+                art_name = exact_index.get(exact_index_key(entry.title))
             if art_name:
                 art_by_code_root.setdefault(entry.code[:3], (folder, art_name))
         return art_by_code_root
@@ -1456,9 +1642,9 @@ class Providers:
     def direct_libretro_art_name(self, entry, libretro_source: str) -> tuple[str, str]:
         folder = LIBRETRO_SOURCE_FOLDERS.get(libretro_source, "Named_Boxarts")
         exact_index, allowed_index = self.libretro_match_index(DEFAULT_SYSTEM, folder)
-        art_name = exact_index.get(normalize_for_match(entry.path.name))
+        art_name = exact_index.get(exact_index_key(entry.path.name))
         if not art_name:
-            art_name = exact_index.get(normalize_for_match(entry.title))
+            art_name = exact_index.get(exact_index_key(entry.title))
         if not art_name and getattr(entry, "code", ""):
             code_root = entry.code[:3]
             aliases = [
@@ -1467,9 +1653,9 @@ class Providers:
                 if alias.code and alias.code[:3] == code_root
             ]
             for alias in sorted(aliases, key=lambda item: (self.app.region_priority(item.title), item.title)):
-                art_name = exact_index.get(normalize_for_match(alias.path.name))
+                art_name = exact_index.get(exact_index_key(alias.path.name))
                 if not art_name:
-                    art_name = exact_index.get(normalize_for_match(alias.title))
+                    art_name = exact_index.get(exact_index_key(alias.title))
                 if art_name:
                     break
             if not art_name:
@@ -1490,6 +1676,10 @@ class Providers:
             return queries
 
         library = self.app.get_game_library()
+        cache_key = (query, id(library))
+        cached_entry = self._libretro_query_cache.get(cache_key)
+        if cached_entry is not None and cached_entry[0] is library:
+            return list(cached_entry[1])
         matched_code_roots = {
             entry.code[:3]
             for entry in library
@@ -1509,7 +1699,11 @@ class Providers:
                 if entry.code[:3] in matched_code_roots and self.app.region_allowed(entry.title):
                     queries.append(entry.title)
 
-        return list(dict.fromkeys(queries))
+        result_queries = list(dict.fromkeys(queries))
+        if len(self._libretro_query_cache) > 512:
+            self._libretro_query_cache.clear()
+        self._libretro_query_cache[cache_key] = (library, result_queries)
+        return list(result_queries)
 
     def local_pack_system_aliases(self, system: str) -> set[str]:
         """Normalized directory names used by common local artwork-pack layouts."""
@@ -1569,15 +1763,8 @@ class Providers:
             return unlabeled, True
         return list(art_files), False
 
-    def search_local_pack_many(
-        self, query: str, max_results: int | None = 20, system: str = DEFAULT_SYSTEM,
-        respect_regions: bool = True,
-    ) -> list[ProviderResult]:
-        pack = self.app.local_pack_var.get().strip()
-        if not pack:
-            raise LookupError("Choose a local art pack folder first.")
-        pack_path = Path(pack).expanduser()
-        resolved_pack = pack_path.resolve()
+    def _local_search_index(self, pack_path: Path, resolved_pack: Path, system: str):
+        """Load (once) and return the console-scoped local art index."""
         if self.local_art_index is None or self.local_art_index_root != resolved_pack:
             primary, europe = iter_art_files(pack_path)
             self.local_art_files = primary + europe
@@ -1585,9 +1772,9 @@ class Providers:
             self.local_art_index_root = resolved_pack
             self.local_art_indexes_by_system = {}
             self.local_art_token_indexes_by_system = {}
-
-        # Console filtering and token indexes are built once per console, not per title.
-        # This keeps local-first lookups usable for large media collections.
+            self._local_art_tokens_by_path = {}
+            self._local_art_data_cache = {}
+        # Console filtering is built once per console, not per title.
         index_key = system.casefold()
         if index_key not in self.local_art_indexes_by_system:
             scoped_art_files, has_console_folder = self.local_pack_art_files_for_system(
@@ -1596,7 +1783,34 @@ class Providers:
             self.local_art_indexes_by_system[index_key] = (
                 build_art_index(scoped_art_files) if has_console_folder else self.local_art_index
             )
-        search_index = self.local_art_indexes_by_system[index_key]
+        return self.local_art_indexes_by_system[index_key]
+
+    def local_exact_art_path(self, query: str, system: str = DEFAULT_SYSTEM) -> Path | None:
+        """Return an exactly-named local art file without reading any image.
+
+        Used by SD scans to decide whether a complete entry is worth a full
+        local search (exact local filenames override stale thumbnails).
+        """
+        pack = self.app.local_pack_var.get().strip()
+        if not pack:
+            return None
+        pack_path = Path(pack).expanduser()
+        search_index = self._local_search_index(pack_path, pack_path.resolve(), system)
+        match_query = clean_title(query).strip() or query.strip()
+        group = search_index.get(exact_index_key(match_query), [])
+        return group[0].path if group else None
+
+    def search_local_pack_many(
+        self, query: str, max_results: int | None = 20, system: str = DEFAULT_SYSTEM,
+        respect_regions: bool = True,
+    ) -> list[ProviderResult]:
+        pack = self.app.local_pack_var.get().strip()
+        if not pack:
+            raise LookupError("Choose a local art pack folder first.")
+        pack_path = Path(pack).expanduser()
+        # Console filtering and token indexes are built once per console, not per title.
+        index_key = system.casefold()
+        search_index = self._local_search_index(pack_path, pack_path.resolve(), system)
         if index_key not in self.local_art_token_indexes_by_system:
             token_index: dict[str, list] = {}
             seen_paths: set[str] = set()
@@ -1613,6 +1827,7 @@ class Providers:
                     indexed_tokens = set(content_tokens(art.title))
                     for part in parent_parts:
                         indexed_tokens.update(content_tokens(part))
+                    self._local_art_tokens_by_path[path_key] = indexed_tokens
                     for token in indexed_tokens:
                         token_index.setdefault(token, []).append(art)
             self.local_art_token_indexes_by_system[index_key] = token_index
@@ -1623,7 +1838,7 @@ class Providers:
         # searches retain No-Intro region tags as requested.
         match_query = clean_title(query).strip() or query.strip()
         query_tokens = content_tokens(match_query)
-        exact_group = search_index.get(normalize_for_match(match_query), [])
+        exact_group = search_index.get(exact_index_key(match_query), [])
         if exact_group:
             candidate_art_files = exact_group
         elif query_tokens:
@@ -1631,13 +1846,15 @@ class Providers:
             rarest_bucket = min(token_buckets, key=len, default=[])
             candidate_art_files = []
             for art in rarest_bucket:
-                try:
-                    parent_parts = art.path.relative_to(pack_path).parts[:-1]
-                except ValueError:
-                    parent_parts = art.path.parts[:-1]
-                art_tokens = set(content_tokens(art.title))
-                for part in parent_parts:
-                    art_tokens.update(content_tokens(part))
+                art_tokens = self._local_art_tokens_by_path.get(str(art.path).casefold())
+                if art_tokens is None:
+                    try:
+                        parent_parts = art.path.relative_to(pack_path).parts[:-1]
+                    except ValueError:
+                        parent_parts = art.path.parts[:-1]
+                    art_tokens = set(content_tokens(art.title))
+                    for part in parent_parts:
+                        art_tokens.update(content_tokens(part))
                 if query_tokens.issubset(art_tokens):
                     candidate_art_files.append(art)
         else:
@@ -1699,11 +1916,15 @@ class Providers:
                     if normalized_match_query in parent_titles
                     else 1
                 )
-                candidate_regions = title_regions(
+                # Explicit regions only: unmarked art is "unknown" (penalty 1
+                # below), not a conflicting "Other" region (penalty 2).
+                candidate_regions = explicit_title_regions(
                     str(art.path.relative_to(pack_path))
                     if art.path.is_relative_to(pack_path)
                     else str(art.path)
                 )
+                if art.is_europe:
+                    candidate_regions = candidate_regions | {"Europe"}
                 if query_regions and candidate_regions:
                     region_penalty = 0 if query_regions & candidate_regions else 2
                 elif query_regions:
@@ -1724,7 +1945,7 @@ class Providers:
                 item[1],
                 item[2],
                 variant_rank(item[4].path.name),
-                self.app.region_priority(self.local_art_region_text(item[4])) if respect_regions else 0,
+                self._local_region_priority(item[4]),
                 -item[0],
                 item[4].path.as_posix().casefold(),
             ),
@@ -1737,14 +1958,24 @@ class Providers:
                 if art and (not respect_regions or self.app.region_allowed(self.local_art_region_text(art)))
             ]
         limit = len(candidates) if max_results is None else max_results
+        if limit <= 0:
+            raise LookupError(f"No local art match found for {query!r} on {system}.")
         results = []
-        for _score, _region_penalty, _context_penalty, _variant_penalty, art in candidates[:limit]:
+        # Walk past corrupt/deleted top candidates until `limit` readable
+        # images are collected, instead of failing on the first bad file.
+        for _score, _region_penalty, _context_penalty, _variant_penalty, art in candidates:
             if not art:
                 continue
-            try:
-                image_data = read_local_art_data(art.path)
-            except (OSError, ValueError):
-                continue
+            path_key = str(art.path)
+            image_data = self._local_art_data_cache.get(path_key)
+            if image_data is None:
+                try:
+                    image_data = read_local_art_data(art.path)
+                except (OSError, ValueError):
+                    continue
+                if len(self._local_art_data_cache) > 512:
+                    self._local_art_data_cache.clear()
+                self._local_art_data_cache[path_key] = image_data
             results.append(
                 ProviderResult(
                     "Local Pack",
@@ -1759,6 +1990,15 @@ class Providers:
         if not results:
             raise LookupError(f"No local art match found for {query!r} on {system}.")
         return results
+
+    def _local_region_priority(self, art) -> int:
+        priority = getattr(self.app, "region_priority", None)
+        if not callable(priority):
+            return 0
+        try:
+            return priority(self.local_art_region_text(art))
+        except Exception:
+            return 0
 
     def local_art_region_text(self, art) -> str:
         markers = [art.path.name]
@@ -1813,14 +2053,25 @@ class Providers:
             if not force_refresh and self._igdb_access_token and time.time() < self._igdb_token_expires_at:
                 token = self._igdb_access_token
             else:
-                response = post_form_json(
-                    "https://id.twitch.tv/oauth2/token",
-                    {
-                        "client_id": client_id,
-                        "client_secret": client_secret,
-                        "grant_type": "client_credentials",
-                    },
-                )
+                if (
+                    not force_refresh
+                    and self._igdb_auth_failure is not None
+                    and time.monotonic() < self._igdb_auth_failure[1]
+                ):
+                    raise self._igdb_auth_failure[0]
+                try:
+                    response = post_form_json(
+                        "https://id.twitch.tv/oauth2/token",
+                        {
+                            "client_id": client_id,
+                            "client_secret": client_secret,
+                            "grant_type": "client_credentials",
+                        },
+                    )
+                except Exception as exc:
+                    self._igdb_auth_failure = (exc, time.monotonic() + 60)
+                    raise
+                self._igdb_auth_failure = None
                 token = str(response.get("access_token") or "").strip()
                 if not token:
                     raise LookupError("Twitch OAuth did not return an IGDB access token. Check the Client ID and Client Secret.")
@@ -1840,9 +2091,19 @@ class Providers:
             "Accept": "application/json",
         }
 
+    def _igdb_post_json(self, url: str, body: str, headers: dict[str, str]):
+        """POST to IGDB, refreshing the OAuth token once on a 401."""
+        try:
+            return post_json(url, body, headers)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 401:
+                raise
+            fresh_headers = self._igdb_auth_headers(force_refresh=True)
+            return post_json(url, body, fresh_headers)
+
     def test_igdb_credentials(self) -> int:
         headers = self._igdb_auth_headers(force_refresh=True)
-        payload = post_json("https://api.igdb.com/v4/platforms", "fields id,name; limit 5;", headers)
+        payload = self._igdb_post_json("https://api.igdb.com/v4/platforms", "fields id,name; limit 5;", headers)
         if not isinstance(payload, list) or not payload:
             raise LookupError("IGDB authenticated, but returned no platform data.")
         return len(payload)
@@ -1853,14 +2114,32 @@ class Providers:
         aliases = IGDB_PLATFORM_ALIASES.get(system, (system,))
         wanted = {self._platform_key(alias) for alias in aliases}
         if self._igdb_platform_catalog is None:
-            payload = post_json(
-                "https://api.igdb.com/v4/platforms",
-                "fields id,name,slug; limit 500;",
-                headers,
-            )
-            if not isinstance(payload, list):
-                raise LookupError("IGDB returned an unexpected platform list.")
-            self._igdb_platform_catalog = [item for item in payload if isinstance(item, dict)]
+            if (
+                self._igdb_catalog_failure is not None
+                and time.monotonic() < self._igdb_catalog_failure[1]
+            ):
+                raise self._igdb_catalog_failure[0]
+            try:
+                catalog: list[dict] = []
+                offset = 0
+                while offset <= 1000:
+                    payload = self._igdb_post_json(
+                        "https://api.igdb.com/v4/platforms",
+                        f"fields id,name,slug; limit 500; offset {offset};",
+                        headers,
+                    )
+                    if not isinstance(payload, list):
+                        raise LookupError("IGDB returned an unexpected platform list.")
+                    page = [item for item in payload if isinstance(item, dict)]
+                    catalog.extend(page)
+                    if len(page) < 500:
+                        break
+                    offset += 500
+                self._igdb_platform_catalog = catalog
+                self._igdb_catalog_failure = None
+            except Exception as exc:
+                self._igdb_catalog_failure = (exc, time.monotonic() + 60)
+                raise
         for platform in self._igdb_platform_catalog:
             if self._platform_key(platform.get("name", "")) in wanted or self._platform_key(platform.get("slug", "")) in wanted:
                 try:
@@ -1887,7 +2166,7 @@ class Providers:
             f' search "{safe_query}";'
             f" where platforms = ({platform_id}); limit 10;"
         )
-        games = post_json("https://api.igdb.com/v4/games", body, headers)
+        games = self._igdb_post_json("https://api.igdb.com/v4/games", body, headers)
         if not isinstance(games, list):
             raise LookupError("IGDB returned an unexpected game-search response.")
         games = sorted(
@@ -1900,18 +2179,38 @@ class Providers:
         )
         results: list[ProviderResult] = []
         limit = 20 if max_results is None else max(1, int(max_results))
+        max_attempts = max(16, limit * 6)
+        attempts = 0
         for game in games:
+            if attempts >= max_attempts:
+                break
             if not isinstance(game, dict):
                 continue
-            image_ids = []
-            if isinstance(game.get("artworks"), list):
-                image_ids.extend(
-                    item.get("image_id") for item in game["artworks"]
-                    if isinstance(item, dict) and item.get("image_id")
-                )
+            game_name = str(game.get("name") or query)
+            # Reject fuzzy non-matches the same way TheGamesDB does, so a
+            # sequel/remake cannot supply artwork for a missing exact game.
+            if title_match_score(query, game_name) < 1.6 or not title_search_compatible(query, game_name):
+                continue
+            image_ids: list[str] = []
+            seen_image_ids: set[str] = set()
+
+            def _add_image_id(image_id) -> None:
+                image_id = str(image_id)
+                if image_id and image_id not in seen_image_ids:
+                    seen_image_ids.add(image_id)
+                    image_ids.append(image_id)
+
+            # Cover first: it is the box art; artworks may be screenshots.
             if isinstance(game.get("cover"), dict) and game["cover"].get("image_id"):
-                image_ids.append(game["cover"]["image_id"])
+                _add_image_id(game["cover"]["image_id"])
+            if isinstance(game.get("artworks"), list):
+                for item in game["artworks"]:
+                    if isinstance(item, dict) and item.get("image_id"):
+                        _add_image_id(item["image_id"])
             for image_id in image_ids[:5]:
+                if attempts >= max_attempts:
+                    break
+                attempts += 1
                 url = f"https://images.igdb.com/igdb/image/upload/t_720p/{image_id}.jpg"
                 try:
                     image_data = fetch_bytes(url, provider="IGDB")
@@ -1920,7 +2219,7 @@ class Providers:
                 except Exception:
                     continue
                 results.append(
-                    ProviderResult("IGDB", f"{game.get('name', query)} - {image_id}", image_data, system)
+                    ProviderResult("IGDB", f"{game_name} - {image_id}", image_data, system)
                 )
                 if len(results) >= limit:
                     return results
@@ -1939,6 +2238,13 @@ class Providers:
             raise LookupError(
                 "Automatic TheGamesDB fallback requires an API key. Add it under Settings → Provider Credentials."
             )
+        if self._tgdb_platforms_memo is not None:
+            return dict(self._tgdb_platforms_memo)
+        if (
+            self._tgdb_platforms_failure is not None
+            and time.monotonic() < self._tgdb_platforms_failure[1]
+        ):
+            raise self._tgdb_platforms_failure[0]
         cache_path = self.app.base_dir / CACHE_FOLDER_NAME / "thegamesdb_platforms.json"
         if cache_path.is_file():
             try:
@@ -1947,14 +2253,23 @@ class Providers:
                     raise ValueError("The cached platform list is not an object")
                 age = time.time() - float(cached.get("fetched_at", 0))
                 raw = cached.get("platforms")
-                if age < 30 * 24 * 60 * 60 and isinstance(raw, dict) and raw:
-                    return {str(name): int(platform_id) for name, platform_id in raw.items()}
+                if 0 <= age < 30 * 24 * 60 * 60 and isinstance(raw, dict) and raw:
+                    platforms = {str(name): int(platform_id) for name, platform_id in raw.items()}
+                    self._tgdb_platforms_memo = platforms
+                    return dict(platforms)
             except (OSError, ValueError, TypeError, json.JSONDecodeError):
                 pass
 
         params = urllib.parse.urlencode({"apikey": api_key})
-        response = request_json(f"{THEGAMESDB_BASE_URL}/v1/Platforms?{params}", WEB_HEADERS)
-        platform_data = response.get("data", {}).get("platforms") or {}
+        try:
+            response = request_json(f"{THEGAMESDB_BASE_URL}/v1/Platforms?{params}", WEB_HEADERS)
+        except Exception as exc:
+            self._tgdb_platforms_failure = (exc, time.monotonic() + 60)
+            raise
+        payload = response.get("data", {}) if isinstance(response, dict) else {}
+        if not isinstance(payload, dict):
+            payload = {}
+        platform_data = payload.get("platforms") or {}
         entries = []
         if isinstance(platform_data, dict):
             for key, value in platform_data.items():
@@ -1977,14 +2292,14 @@ class Providers:
 
         platforms = {name: platform_id for name, platform_id in entries}
         try:
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            cache_path.write_text(
-                json.dumps({"fetched_at": time.time(), "platforms": platforms}, indent=2),
-                encoding="utf-8",
+            write_json_atomic(
+                cache_path, {"fetched_at": time.time(), "platforms": platforms}
             )
         except OSError:
             pass
-        return platforms
+        self._tgdb_platforms_memo = platforms
+        self._tgdb_platforms_failure = None
+        return dict(platforms)
 
     @staticmethod
     def test_thegamesdb_api_key(api_key: str) -> int:
@@ -2047,7 +2362,11 @@ class Providers:
             }
         )
         data = request_json(f"{THEGAMESDB_BASE_URL}/v1.1/Games/ByGameName?{params}", WEB_HEADERS)
+        if not isinstance(data, dict):
+            raise LookupError(f"TheGamesDB returned an unexpected response for {query!r}.")
         payload = data.get("data", {})
+        if not isinstance(payload, dict):
+            payload = {}
         games = payload.get("games") or []
         games = sorted(
             (game for game in games if isinstance(game, dict)),
@@ -2058,11 +2377,22 @@ class Providers:
             ),
         )
         include = data.get("include", {})
+        if not isinstance(include, dict):
+            include = {}
         boxart = include.get("boxart", {})
-        base = boxart.get("base_url", {}).get("original") or boxart.get("base_url", {}).get("large") or ""
+        if not isinstance(boxart, dict):
+            boxart = {}
+        base_url = boxart.get("base_url", {})
+        if not isinstance(base_url, dict):
+            base_url = {}
+        base = base_url.get("original") or base_url.get("large") or ""
         images = boxart.get("data") or boxart.get("images") or {}
+        if not isinstance(images, dict):
+            images = {}
         results: list[ProviderResult] = []
-        limit = 20 if max_results is None else max_results
+        limit = 20 if max_results is None else max(1, int(max_results))
+        max_attempts = max(16, limit * 6)
+        attempts = 0
 
         def image_priority(image: dict) -> tuple[int, str]:
             side = str(image.get("side") or image.get("type") or "").casefold()
@@ -2072,6 +2402,8 @@ class Providers:
             return (0 if is_front else 2 if is_back else 1, filename)
 
         for game in games:
+            if attempts >= max_attempts:
+                break
             game_title = str(game.get("game_title") or game.get("name") or query)
             # Do not accept a sequel/remake simply because the API's search is fuzzy.
             if title_match_score(query, game_title) < 1.6 or not title_search_compatible(query, game_title):
@@ -2083,9 +2415,12 @@ class Providers:
             if not isinstance(game_images, list):
                 continue
             for image in sorted((image for image in game_images if isinstance(image, dict)), key=image_priority):
+                if attempts >= max_attempts:
+                    break
                 image_path = image.get("filename") or image.get("url") or image.get("thumb")
                 if not image_path:
                     continue
+                attempts += 1
                 image_path = str(image_path).strip()
                 if image_path.startswith(("http://", "https://")):
                     image_url = image_path
@@ -2145,8 +2480,15 @@ class Providers:
                     continue
                 include = data.get("include", {}) if isinstance(data, dict) else {}
                 boxart = include.get("boxart", {}) if isinstance(include, dict) else {}
-                base = boxart.get("base_url", {}).get("original") or boxart.get("base_url", {}).get("large") or ""
+                if not isinstance(boxart, dict):
+                    boxart = {}
+                base_url = boxart.get("base_url", {})
+                if not isinstance(base_url, dict):
+                    base_url = {}
+                base = base_url.get("original") or base_url.get("large") or ""
                 images = boxart.get("data") or boxart.get("images") or {}
+                if not isinstance(images, dict):
+                    images = {}
                 results: list[ProviderResult] = []
                 limit = 20 if max_results is None else max(1, int(max_results))
 
@@ -2199,6 +2541,10 @@ class Providers:
                 errors.append(f"TheGamesDB {hash_type.upper()}: matching game had no usable box art")
             except Exception as exc:
                 errors.append(f"TheGamesDB {hash_type.upper()}: {exc}")
+                # Auth/rate-limit failures will not succeed for other hash
+                # types either; don't burn two more doomed API calls.
+                if any(code in str(exc) for code in ("401", "403", "429")):
+                    break
         raise LookupError("; ".join(errors) if errors else "No usable TheGamesDB ROM-hash result.")
 
     def _screenscraper_credentials(self) -> dict[str, str]:
@@ -2253,29 +2599,40 @@ class Providers:
     def screenscraper_systems(self, refresh: bool = False) -> list[dict]:
         if self._screenscraper_system_records is not None and not refresh:
             return self._screenscraper_system_records
+        if (
+            not refresh
+            and self._ss_systems_failure is not None
+            and time.monotonic() < self._ss_systems_failure[1]
+        ):
+            raise self._ss_systems_failure[0]
         params = self._screenscraper_credentials()
-        payload = request_json(
-            "https://www.screenscraper.fr/api2/systemesListe.php?" + urllib.parse.urlencode(params),
-            WEB_HEADERS,
-        )
-        response = payload.get("response", {}) if isinstance(payload, dict) else {}
-        systems_block = response.get("systemes", {}) if isinstance(response, dict) else {}
-        systems = systems_block.get("systeme", []) if isinstance(systems_block, dict) else systems_block
-        if isinstance(systems, dict):
-            systems = [systems]
-        if not isinstance(systems, list):
-            systems = []
-        records = []
-        for item in systems:
-            if not isinstance(item, dict):
-                continue
-            system_id = item.get("id") or item.get("systemeid")
-            names = self._screen_system_names(item)
-            if system_id is not None and names:
-                records.append({"id": str(system_id), "names": names})
-        if not records:
-            detail = response.get("message") or response.get("erreur") or "no systems were returned"
-            raise LookupError(f"ScreenScraper did not return a usable system list ({detail}). Check developer credentials.")
+        try:
+            payload = request_json(
+                "https://www.screenscraper.fr/api2/systemesListe.php?" + urllib.parse.urlencode(params),
+                WEB_HEADERS,
+            )
+            response = payload.get("response", {}) if isinstance(payload, dict) else {}
+            systems_block = response.get("systemes", {}) if isinstance(response, dict) else {}
+            systems = systems_block.get("systeme", []) if isinstance(systems_block, dict) else systems_block
+            if isinstance(systems, dict):
+                systems = [systems]
+            if not isinstance(systems, list):
+                systems = []
+            records = []
+            for item in systems:
+                if not isinstance(item, dict):
+                    continue
+                system_id = item.get("id") or item.get("systemeid")
+                names = self._screen_system_names(item)
+                if system_id is not None and names:
+                    records.append({"id": str(system_id), "names": names})
+            if not records:
+                detail = response.get("message") or response.get("erreur") or "no systems were returned"
+                raise LookupError(f"ScreenScraper did not return a usable system list ({detail}). Check developer credentials.")
+        except Exception as exc:
+            self._ss_systems_failure = (exc, time.monotonic() + 60)
+            raise
+        self._ss_systems_failure = None
         self._screenscraper_system_records = records
         return records
 
@@ -2323,11 +2680,18 @@ class Providers:
         )
         results: list[ProviderResult] = []
         limit = 20 if max_results is None else max(1, int(max_results))
+        max_attempts = max(16, limit * 6)
+        attempts = 0
         preferred_types = ("box-2D", "box-3D", "wheel-hd", "wheel", "sstitle", "screenmarquee", "steamgrid")
         for game in games:
+            if attempts >= max_attempts:
+                break
             if not isinstance(game, dict):
                 continue
             title = game.get("nom") or game.get("nom_eu") or game.get("name") or query
+            # Reject fuzzy non-matches the same way TheGamesDB does.
+            if title_match_score(query, str(title)) < 1.6 or not title_search_compatible(query, str(title)):
+                continue
             medias_block = game.get("medias", {})
             medias = medias_block.get("media", []) if isinstance(medias_block, dict) else medias_block
             if isinstance(medias, dict):
@@ -2338,6 +2702,9 @@ class Providers:
                 for media in medias:
                     if not isinstance(media, dict) or media.get("type") != preferred or not media.get("url"):
                         continue
+                    if attempts >= max_attempts:
+                        break
+                    attempts += 1
                     try:
                         image_data = fetch_bytes(str(media["url"]), provider="ScreenScraper")
                         if not is_valid_image_data(image_data):
@@ -2366,14 +2733,20 @@ class Providers:
         params.update(
             {
                 "systemeid": self.screenscraper_system_id(system),
-                "crc": str(hashes.get("crc", "")),
-                "md5": str(hashes.get("md5", "")),
-                "sha1": str(hashes.get("sha1", "")),
                 "romtype": "rom",
                 "romnom": rom_path.name,
-                "romtaille": str(hashes.get("size", rom_path.stat().st_size)),
             }
         )
+        for hash_key in ("crc", "md5", "sha1"):
+            if hashes.get(hash_key):
+                params[hash_key] = str(hashes[hash_key])
+        rom_size = hashes.get("size")
+        if rom_size is None:
+            try:
+                rom_size = rom_path.stat().st_size
+            except OSError:
+                rom_size = 0
+        params["romtaille"] = str(rom_size)
         data = request_json(
             "https://www.screenscraper.fr/api2/jeuInfos.php?" + urllib.parse.urlencode(params),
             WEB_HEADERS,
@@ -2461,7 +2834,9 @@ def crop_image(image: Image.Image, size: tuple[int, int], crop: CropSettings) ->
     if should_fit_art(image, size):
         return fit_image_to_canvas(image, size, crop.zoom, crop.x, crop.y)
 
-    image = image.convert("RGB")
+    # Keep alpha so transparent artwork survives to the DST1 BMP writer
+    # instead of being flattened to its (meaningless) RGB values.
+    image = image.convert("RGBA")
     target_w, target_h = size
     min_scale = max(target_w / image.width, target_h / image.height)
     scale = max(min_scale, min_scale * crop.zoom)
@@ -3531,6 +3906,8 @@ class ThumbnailScraperApp(tk.Tk):
             return
         try:
             with Image.open(path) as image:
+                if image.width * image.height > 16_000_000:
+                    raise ValueError("Image exceeds the 16,000,000-pixel safety limit.")
                 self.converter_source_image = image.copy()
         except (OSError, ValueError) as exc:
             messagebox.showwarning(APP_NAME, f"Could not open that image:\n{exc}")
@@ -4751,27 +5128,50 @@ class ThumbnailScraperApp(tk.Tk):
         # A new query replaces the result set; release gallery image objects from
         # the previous query. Region-priority changes reuse these cached thumbs.
         self._gallery_thumb_cache.clear()
+        # Capture Tk values on the UI thread and guard against stale workers:
+        # a slow earlier search must not overwrite a newer search's results.
+        generation = vars(self).get("_preview_search_generation", 0) + 1
+        vars(self)["_preview_search_generation"] = generation
+        provider = self.preview_provider_var.get()
+        query = self.search_var.get()
+        libretro_source = self.preview_libretro_source_var.get()
+        system = self.preview_system_var.get()
+        self.status_var.set("Searching for artwork…")
+
         def worker():
             try:
-                self.status_var.set("Searching for artwork…")
                 results = self.providers.search_many(
-                    self.preview_provider_var.get(),
-                    self.search_var.get(),
+                    provider,
+                    query,
                     max_results=PREVIEW_RESULT_LIMIT,
-                    libretro_source=self.preview_libretro_source_var.get(),
-                    system=self.preview_system_var.get(),
+                    libretro_source=libretro_source,
+                    system=system,
                 )
-                self.result_options = results
                 result = results[0]
-                image = Image.open(__import__("io").BytesIO(result.image_data))
-                self.current_result = result
-                self.current_source_image = image
-                self.after(0, self.refresh_result_gallery)
+                with Image.open(io.BytesIO(result.image_data)) as image:
+                    source_image = image.copy()
             except Exception as exc:
-                self.after(0, lambda error=exc: messagebox.showwarning(APP_NAME, str(error)))
-                self.status_var.set("Preview failed.")
-            finally:
-                self.after(0, lambda: self.set_preview_loading(False))
+                def fail(error=exc):
+                    if generation != vars(self).get("_preview_search_generation", 0):
+                        return
+                    messagebox.showwarning(APP_NAME, str(error))
+                    self.status_var.set("Preview failed.")
+                    self.set_preview_loading(False)
+
+                self.after(0, fail)
+                return
+
+            def apply():
+                if generation != vars(self).get("_preview_search_generation", 0):
+                    return
+                self.result_options = results
+                self.current_result = result
+                self.current_source_image = source_image
+                self.refresh_result_gallery()
+                self.set_preview_loading(False)
+
+            self.after(0, apply)
+
         threading.Thread(target=worker, daemon=True).start()
 
     def build_preview_search(self):
@@ -4931,18 +5331,24 @@ class ThumbnailScraperApp(tk.Tk):
 
     def use_selected_result(self, result: ProviderResult):
         self.current_result = result
-        self.current_source_image = Image.open(__import__("io").BytesIO(result.image_data))
+        with Image.open(io.BytesIO(result.image_data)) as image:
+            self.current_source_image = image.copy()
         self.update_preview()
 
     def choose_preview_local(self):
         path = filedialog.askopenfilename(filetypes=[("Images", "*.png *.jpg *.jpeg *.bmp *.webp"), ("All files", "*.*")])
         if not path:
             return
-        data = Path(path).read_bytes()
+        try:
+            data = read_local_art_data(Path(path))
+        except (OSError, ValueError) as exc:
+            messagebox.showwarning(APP_NAME, f"Could not open that image:\n{exc}")
+            return
         self.current_result = ProviderResult("Local Image", Path(path).name, data, self.preview_system_var.get())
         self.current_local_path = path
         self.result_options = [self.current_result]
-        self.current_source_image = Image.open(path)
+        with Image.open(io.BytesIO(data)) as image:
+            self.current_source_image = image.copy()
         self.refresh_result_gallery()
 
     def cache_provider_result(self, result: ProviderResult, source: str = "manual") -> str:
@@ -5140,6 +5546,10 @@ class ThumbnailScraperApp(tk.Tk):
         ttk.Button(buttons, text="Cancel", command=dialog.destroy).pack(side="right", padx=(8, 0))
         ttk.Button(buttons, text="Scan", style="Accent.TButton", command=begin).pack(side="right")
 
+    def _request_sd_scan_cancel(self):
+        vars(self)["_sd_scan_cancel_requested"] = True
+        self.status_var.set("Cancelling SD scan after the current item…")
+
     def start_sd_scan(
         self, root: Path, source: str, size_names: list[str], include_gba: bool,
         use_hash_matching: bool = False, auto_fallback: bool = False,
@@ -5153,6 +5563,7 @@ class ThumbnailScraperApp(tk.Tk):
             self,
             "Scan SD Card",
             "Scanning folders on the SD card…",
+            cancel_callback=self._request_sd_scan_cancel,
         )
 
         def report_progress(heading, current=None, total=None, detail=""):
@@ -5178,16 +5589,31 @@ class ThumbnailScraperApp(tk.Tk):
         threading.Thread(target=worker, daemon=True).start()
 
     def iter_supported_files_on_sd(self, root: Path, include_gba: bool, progress_callback=None):
-        """Yield supported ROM files incrementally in a stable directory walk."""
+        """Yield supported ROM files incrementally in a stable directory walk.
+
+        Kernel/system folders are excluded only at the SD root (a user's
+        ``Game Boy/Backup`` folder may hold real ROMs); generated artwork
+        output folders (``IMGS``/``IMGS2``) are excluded at any depth, and
+        hidden (dot) folders are always skipped.
+        """
         folders_visited = 0
         found_count = 0
+        skipped_folders = 0
+        root_path = Path(root)
         for current, directories, filenames in os.walk(root):
             folders_visited += 1
-            directories[:] = [
-                name
-                for name in directories
-                if not name.startswith(".") and name.casefold() not in SCAN_EXCLUDED_FOLDERS
-            ]
+            at_root = Path(current) == root_path
+            kept = []
+            for name in directories:
+                folded = name.casefold()
+                if name.startswith("."):
+                    skipped_folders += 1
+                    continue
+                if folded in ("imgs", "imgs2") or (at_root and folded in SCAN_EXCLUDED_FOLDERS):
+                    skipped_folders += 1
+                    continue
+                kept.append(name)
+            directories[:] = kept
             directories.sort(key=str.casefold)
             filenames.sort(key=str.casefold)
             current_path = Path(current)
@@ -5210,11 +5636,12 @@ class ThumbnailScraperApp(tk.Tk):
                     f"Folders visited: {folders_visited:,}; supported ROMs found: {found_count:,}",
                 )
         if progress_callback:
+            skipped_note = f" Skipped {skipped_folders:,} excluded/hidden folder(s)." if skipped_folders else ""
             progress_callback(
                 "SD card folder scan complete",
                 1,
                 1,
-                f"Found {found_count:,} supported ROM files in {folders_visited:,} folders.",
+                f"Found {found_count:,} supported ROM files in {folders_visited:,} folders.{skipped_note}",
             )
 
     def supported_files_on_sd(self, root: Path, include_gba: bool, progress_callback=None) -> list[tuple[Path, str]]:
@@ -5302,8 +5729,17 @@ class ThumbnailScraperApp(tk.Tk):
                 return candidate
         return None
 
-    def cache_sd_scan_image(self, cache_path: Path, data: bytes, overwrite: bool = False) -> str:
-        """Persist a validated provider response as a reusable PNG cache file."""
+    @staticmethod
+    def _read_valid_image_file(path: Path) -> bytes | None:
+        """Read and decode-validate an image file exactly once."""
+        try:
+            data = Path(path).read_bytes()
+        except OSError:
+            return None
+        return data if is_valid_image_data(data) else None
+
+    def _cache_sd_scan_image_bytes(self, cache_path: Path, data: bytes, overwrite: bool = False) -> bytes:
+        """Persist artwork as a PNG cache file and return the cached bytes."""
         if not is_valid_image_data(data):
             raise ValueError("Cannot cache invalid or incomplete artwork data.")
         cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -5311,18 +5747,27 @@ class ThumbnailScraperApp(tk.Tk):
             with Image.open(io.BytesIO(data)) as source_image:
                 source_image.load()
                 converted = source_image.convert("RGBA")
-                descriptor, temporary_name = tempfile.mkstemp(
-                    prefix=f".{cache_path.stem}.",
-                    suffix=".tmp.png",
-                    dir=cache_path.parent,
-                )
-                os.close(descriptor)
-                temporary = Path(temporary_name)
-                try:
-                    converted.save(temporary, format="PNG")
-                    temporary.replace(cache_path)
-                finally:
-                    temporary.unlink(missing_ok=True)
+                buffer = io.BytesIO()
+                converted.save(buffer, format="PNG")
+                payload = buffer.getvalue()
+            descriptor, temporary_name = tempfile.mkstemp(
+                prefix=f".{cache_path.stem}.",
+                suffix=".tmp.png",
+                dir=cache_path.parent,
+            )
+            temporary = Path(temporary_name)
+            try:
+                with os.fdopen(descriptor, "wb") as output:
+                    output.write(payload)
+                temporary.replace(cache_path)
+            finally:
+                temporary.unlink(missing_ok=True)
+            return payload
+        return cache_path.read_bytes()
+
+    def cache_sd_scan_image(self, cache_path: Path, data: bytes, overwrite: bool = False) -> str:
+        """Persist a validated provider response as a reusable PNG cache file."""
+        self._cache_sd_scan_image_bytes(cache_path, data, overwrite=overwrite)
         return str(cache_path)
 
     def ask_sd_download_fallback_skip(self, system: str, art_name: str, error: Exception | str) -> str:
@@ -5423,15 +5868,16 @@ class ThumbnailScraperApp(tk.Tk):
         # Shared with the main-thread fallback prompt so its checkbox can apply
         # automatically to every later download failure in this scan.
         self._sd_auto_fallback_state = {"enabled": bool(auto_fallback)}
+        vars(self)["_sd_scan_cancel_requested"] = False
+
+        def cancelled() -> bool:
+            return bool(vars(self).get("_sd_scan_cancel_requested", False))
 
         def report(heading, current=None, total=None, detail=""):
             if progress_callback:
                 progress_callback(heading, current, total, detail)
 
         report("Scanning SD card folders", None, None, str(root))
-        file_total = sum(
-            1 for _path, _system in self.iter_supported_files_on_sd(root, include_gba)
-        )
         files = self.iter_supported_files_on_sd(
             root,
             include_gba,
@@ -5453,13 +5899,17 @@ class ThumbnailScraperApp(tk.Tk):
         unmatched: list[str] = []
         unmatched_games: list[dict[str, str]] = []
         seen_targets: set[str] = set()
+        files_found = 0
 
         for number, (path, system) in enumerate(files, start=1):
-            if number == 1 or number % 10 == 0 or number == file_total:
+            files_found = number
+            if cancelled():
+                break
+            if number == 1 or number % 10 == 0:
                 report(
                     "Matching found games against Libretro",
-                    number,
-                    max(1, file_total),
+                    None,
+                    None,
                     f"{system}: {path.name}",
                 )
             try:
@@ -5481,7 +5931,53 @@ class ThumbnailScraperApp(tk.Tk):
             # itself must not contact online artwork services.
             candidates.append(SdRomCandidate(path, system, target_name, relative, None))
 
+        # Resolve candidate directories once per size; thousands of ROMs should
+        # not trigger thousands of repeated directory listings. Decide which
+        # ROM/size pairs need work before the local-pack phase so complete
+        # entries do not pay for local searches on incremental rescans
+        # (local-pack priority still checks every candidate, since a local
+        # match must override existing artwork).
+        output_roots_by_size = {
+            size: self.sd_thumbnail_output_roots(root, size)
+            for size in set(size_names)
+        }
+        needed_sizes: dict[str, set[str]] = {}
+        updates: dict[int, str] = {}
+        skipped_existing = 0
+        for index, candidate in enumerate(candidates, start=1):
+            if cancelled():
+                break
+            if index == 1 or index % 10 == 0 or index == len(candidates):
+                report(
+                    "Checking for existing thumbnails",
+                    index,
+                    max(1, len(candidates)),
+                    candidate.path.name,
+                )
+            target_key = candidate.relative.casefold()
+            missing: set[str] = set()
+            for size in size_names:
+                key = (target_key, size)
+                item_entry = existing_items.get(key)
+                if item_entry:
+                    item_index, item = item_entry
+                    if item.image_path and is_valid_image_file(item.image_path):
+                        skipped_existing += 1
+                        continue
+                output_path = self.existing_sd_thumbnail(
+                    root, candidate.relative, size, output_roots_by_size[size]
+                )
+                if output_path is not None:
+                    if item_entry:
+                        updates[item_entry[0]] = str(output_path)
+                    skipped_existing += 1
+                    continue
+                missing.add(size)
+            if missing:
+                needed_sizes[target_key] = missing
+
         local_pack_matches: dict[str, ProviderResult] = {}
+        local_pack_all_matches: dict[str, ProviderResult] = {}
         # Test instances can be created without initializing Tk; reading vars()
         # avoids Tk's recursive __getattr__ when an optional setting is absent.
         app_state = vars(self)
@@ -5504,6 +6000,24 @@ class ThumbnailScraperApp(tk.Tk):
                         max(1, len(candidates)),
                         f"{candidate.system}: {candidate.path.name}",
                     )
+                if cancelled():
+                    break
+                if not local_priority_enabled and not needed_sizes.get(candidate.relative.casefold()):
+                    # Already complete. Only an exactly-named local file may
+                    # override the existing thumbnail, so probe the index by
+                    # name (no image read) and skip the full local search
+                    # unless an exact candidate exists.
+                    probe = getattr(self.providers, "local_exact_art_path", None)
+                    if callable(probe):
+                        try:
+                            try:
+                                exact_path = probe(candidate.title, system=candidate.system)
+                            except TypeError:
+                                exact_path = probe(candidate.title, candidate.system)
+                        except Exception:
+                            exact_path = None
+                        if not exact_path:
+                            continue
                 try:
                     try:
                         local_results = local_search(
@@ -5518,62 +6032,23 @@ class ThumbnailScraperApp(tk.Tk):
                 if not local_results or not is_valid_image_data(local_results[0].image_data):
                     continue
                 local_result = local_results[0]
+                local_pack_all_matches[candidate.relative.casefold()] = local_result
                 if local_priority_enabled or self.providers.local_art_result_is_exact_for_title(
                     local_result, candidate.title, local_pack_root
                 ):
                     local_pack_matches[candidate.relative.casefold()] = local_result
 
-        # Resolve candidate directories once per size; thousands of ROMs should
-        # not trigger thousands of repeated directory listings.
-        output_roots_by_size = {
-            size: self.sd_thumbnail_output_roots(root, size)
-            for size in set(size_names)
-        }
-
-        # Decide which ROM/size pairs need work before attempting fallback search.
-        # This avoids querying or downloading fallback art for complete existing
-        # IMGS/IMGS2 output on subsequent scans.
-        needed_sizes: dict[str, set[str]] = {}
-        updates: dict[int, str] = {}
-        skipped_existing = 0
-        for index, candidate in enumerate(candidates, start=1):
-            if index == 1 or index % 10 == 0 or index == len(candidates):
-                report(
-                    "Checking for existing thumbnails",
-                    index,
-                    max(1, len(candidates)),
-                    candidate.path.name,
-                )
-            target_key = candidate.relative.casefold()
-            if target_key in local_pack_matches:
-                # Queue even already-complete sizes for refresh by the Custom Art build step.
-                needed_sizes[target_key] = set(size_names)
-                continue
-            missing: set[str] = set()
-            for size in size_names:
-                key = (target_key, size)
-                item_entry = existing_items.get(key)
-                if item_entry:
-                    item_index, item = item_entry
-                    if item.image_path and is_valid_image_file(item.image_path):
-                        skipped_existing += 1
-                        continue
-                output_path = self.existing_sd_thumbnail(
-                    root, candidate.relative, size, output_roots_by_size[size]
-                )
-                if output_path is not None:
-                    if item_entry:
-                        updates[item_entry[0]] = str(output_path)
-                    skipped_existing += 1
-                    continue
-                missing.add(size)
-            if missing:
-                needed_sizes[target_key] = missing
+        # Local-pack matches queue even already-complete sizes for refresh by
+        # the Custom Art build step.
+        for _local_key in local_pack_matches:
+            needed_sizes[_local_key] = set(size_names)
 
         matches: list[SdArtworkMatch] = []
         candidates_by_relative = {candidate.relative.casefold(): candidate for candidate in candidates}
         pre_cache_hits = 0
         for index, candidate in enumerate(candidates, start=1):
+            if cancelled():
+                break
             if index == 1 or index % 5 == 0 or index == len(candidates):
                 report(
                     "Checking cached artwork before providers",
@@ -5605,28 +6080,22 @@ class ThumbnailScraperApp(tk.Tk):
             # The custom-list image path can survive upgrades from older versions.
             cached_data = b""
             for _item_index, cached_item in existing_items_by_relative.get(target_key, []):
-                cached_path = Path(cached_item.image_path) if cached_item.image_path else None
-                if cached_path and is_valid_image_file(cached_path):
-                    try:
-                        candidate_data = cached_path.read_bytes()
-                        if is_valid_image_data(candidate_data):
-                            cached_data = candidate_data
-                            break
-                    except OSError:
-                        pass
+                if not cached_item.image_path:
+                    continue
+                candidate_data = self._read_valid_image_file(Path(cached_item.image_path))
+                if candidate_data:
+                    cached_data = candidate_data
+                    break
 
             # Next check the persistent cache keyed directly by ROM path. This
             # happens before find_libretro_art_name or any provider search.
             rom_cache_path = self.sd_scan_rom_cache_path(folder, candidate.system, candidate.relative)
-            if not cached_data and is_valid_image_file(rom_cache_path):
-                try:
-                    candidate_data = rom_cache_path.read_bytes()
-                    if is_valid_image_data(candidate_data):
-                        cached_data = candidate_data
-                    else:
-                        rom_cache_path.unlink(missing_ok=True)
-                except OSError:
-                    cached_data = b""
+            if not cached_data:
+                candidate_data = self._read_valid_image_file(rom_cache_path)
+                if candidate_data:
+                    cached_data = candidate_data
+                elif rom_cache_path.exists():
+                    rom_cache_path.unlink(missing_ok=True)
             if cached_data:
                 cache_tag = hashlib.sha256(target_key.encode("utf-8")).hexdigest()[:10]
                 matches.append(
@@ -5692,6 +6161,16 @@ class ThumbnailScraperApp(tk.Tk):
                 # Region preferences guide interactive search, but an installed
                 # game scan should use any matching image already on disk.
                 if pack_setting is not None and pack_setting.get().strip() and callable(local_search):
+                    stored_result = local_pack_all_matches.get(target_key)
+                    if stored_result is not None and is_valid_image_data(stored_result.image_data):
+                        matches.append(
+                            SdArtworkMatch(
+                                candidate.path, candidate.system, stored_result.label,
+                                candidate.relative, "Local Pack", stored_result.image_data,
+                                stored_result.source_path,
+                            )
+                        )
+                        continue
                     try:
                         try:
                             local_results = local_search(
@@ -5796,11 +6275,13 @@ class ThumbnailScraperApp(tk.Tk):
             if key not in needed_art:
                 continue
             for _index, item in existing_items_by_relative.get(match.relative.casefold(), []):
-                if item.image_path and is_valid_image_file(item.image_path):
+                if item.image_path and Path(item.image_path).is_file():
                     prior_item_cache_by_art.setdefault(key, Path(item.image_path))
                     break
 
         for cache_index, key in enumerate(sorted(needed_art), start=1):
+            if cancelled():
+                break
             if cache_index == 1 or cache_index % 5 == 0 or cache_index == len(needed_art):
                 report(
                     "Checking cached artwork",
@@ -5822,22 +6303,19 @@ class ThumbnailScraperApp(tk.Tk):
                 # Populate the general source cache for compatibility with older
                 # paths, while counting only the original per-ROM hit above.
                 try:
-                    self.cache_sd_scan_image(cache_path, match.image_data)
-                    downloaded[key] = cache_path.read_bytes()
+                    downloaded[key] = self._cache_sd_scan_image_bytes(cache_path, match.image_data)
                 except Exception as exc:
                     download_errors.append(
                         f"{system}: {display_libretro_name(art_name)} (cache write failed: {exc})"
                     )
                 continue
-            if is_valid_image_file(cache_path):
-                try:
-                    cached_data = cache_path.read_bytes()
-                except OSError:
-                    cached_data = b""
-                if is_valid_image_data(cached_data):
-                    downloaded[key] = cached_data
-                    cache_hits += 1
-                    continue
+            cached_data = self._read_valid_image_file(cache_path) if cache_path.exists() else None
+            if cached_data:
+                downloaded[key] = cached_data
+                cache_hits += 1
+                continue
+            if cache_path.exists():
+                # Present but invalid (or unreadable): drop it so it is rebuilt.
                 try:
                     cache_path.unlink()
                 except OSError:
@@ -5846,21 +6324,15 @@ class ThumbnailScraperApp(tk.Tk):
             # Migrate/reuse a prior source-image cache if one is associated with
             # this ROM entry. This also avoids re-downloading when only size changes.
             legacy_path = prior_item_cache_by_art.get(key)
-            if legacy_path and is_valid_image_file(legacy_path):
-                try:
-                    legacy_data = legacy_path.read_bytes()
-                    if is_valid_image_data(legacy_data):
-                        self.cache_sd_scan_image(cache_path, legacy_data)
-                        downloaded[key] = cache_path.read_bytes()
+            if legacy_path:
+                legacy_data = self._read_valid_image_file(legacy_path)
+                if legacy_data:
+                    try:
+                        downloaded[key] = self._cache_sd_scan_image_bytes(cache_path, legacy_data)
                         cache_hits += 1
                         continue
-                except (OSError, ValueError, SyntaxError):
-                    pass
-            if cache_path.exists() and not is_valid_image_file(cache_path):
-                try:
-                    cache_path.unlink()
-                except OSError:
-                    pass
+                    except (OSError, ValueError):
+                        pass
 
             # Fallback searches already downloaded and validated their selected
             # image. Persist those bytes directly; don't fetch the URL again.
@@ -5869,8 +6341,7 @@ class ThumbnailScraperApp(tk.Tk):
                 data = match.image_data
                 downloaded[key] = data
                 try:
-                    self.cache_sd_scan_image(cache_path, data)
-                    downloaded[key] = cache_path.read_bytes()
+                    downloaded[key] = self._cache_sd_scan_image_bytes(cache_path, data)
                 except Exception as exc:
                     download_errors.append(
                         f"{system}: {display_libretro_name(art_name)} (cache write failed: {exc})"
@@ -5887,13 +6358,18 @@ class ThumbnailScraperApp(tk.Tk):
                 len(to_download),
                 f"{len(to_download):,} images to download",
             )
-            with ThreadPoolExecutor(max_workers=8) as executor:
+            executor = ThreadPoolExecutor(max_workers=8)
+            try:
                 future_to_art = {
                     executor.submit(http_get, libretro_raw_url(system, folder, art_name)): key
                     for key in sorted(to_download)
                     for _provider, system, art_name in [key]
                 }
                 for download_index, future in enumerate(as_completed(future_to_art), start=1):
+                    if cancelled():
+                        for pending in future_to_art:
+                            pending.cancel()
+                        break
                     key = future_to_art[future]
                     _provider, system, art_name = key
                     url = libretro_raw_url(system, folder, art_name)
@@ -5939,12 +6415,28 @@ class ThumbnailScraperApp(tk.Tk):
                                     )
                                 if not fallback or not is_valid_image_data(fallback[0].image_data):
                                     raise LookupError("No fallback provider returned usable image data")
-                                provider_by_relative[matches_by_art[key].relative.casefold()] = fallback[0].provider
-                                data = fallback[0].image_data
+                                fallback_result = fallback[0]
+                                # Correct the provider label for every ROM
+                                # sharing this deduplicated artwork key.
+                                for other_match in matches:
+                                    if match_key(other_match) == key:
+                                        provider_by_relative[other_match.relative.casefold()] = fallback_result.provider
+                                data = fallback_result.image_data
                                 downloaded[key] = data
-                                cache_path = cache_paths[key]
-                                self.cache_sd_scan_image(cache_path, data)
-                                downloaded[key] = cache_path.read_bytes()
+                                # Cache under the fallback provider's own key,
+                                # never the Libretro slot: a transient Libretro
+                                # failure must not poison later Libretro hits.
+                                # (The per-ROM cache in the final phase also
+                                # persists these bytes by ROM identity.)
+                                try:
+                                    self._cache_sd_scan_image_bytes(
+                                        self.sd_scan_cache_path(
+                                            fallback_result.provider, system, fallback_result.label
+                                        ),
+                                        data,
+                                    )
+                                except Exception:
+                                    pass
                                 report(
                                     f"Artwork recovered from {fallback[0].provider}",
                                     download_index,
@@ -5965,12 +6457,14 @@ class ThumbnailScraperApp(tk.Tk):
                         downloaded[key] = data
                         try:
                             cache_path = cache_paths[key]
-                            self.cache_sd_scan_image(cache_path, data)
-                            downloaded[key] = cache_path.read_bytes()
+                            downloaded[key] = self._cache_sd_scan_image_bytes(cache_path, data)
                         except Exception as exc:
                             download_errors.append(
                                 f"{system}: {display_libretro_name(art_name)} (cache write failed: {exc})"
                             )
+
+            finally:
+                executor.shutdown(wait=False, cancel_futures=True)
 
         additions: list[CustomRomItem] = []
         matched_files = len(matches)
@@ -5981,6 +6475,8 @@ class ThumbnailScraperApp(tk.Tk):
         for paths in provider_matches.values():
             paths.sort(key=str.casefold)
         for match_index, match in enumerate(matches, start=1):
+            if cancelled():
+                break
             if match_index == 1 or match_index % 10 == 0 or match_index == len(matches):
                 report(
                     "Preparing Custom Art entries",
@@ -6022,14 +6518,17 @@ class ThumbnailScraperApp(tk.Tk):
                 )
                 # Custom entries use the per-ROM cache so later scans can reuse
                 # this exact image before querying providers.
-                image_path = str(rom_cache_path if is_valid_image_file(rom_cache_path) else provider_cache_path)
-                if not is_valid_image_file(image_path):
-                    try:
-                        image_path = self.cache_provider_result(
-                            ProviderResult(match.provider, match.art_name, data, match.system), cache_source
-                        )
-                    except Exception:
-                        continue
+                if is_valid_image_file(rom_cache_path):
+                    image_path = str(rom_cache_path)
+                else:
+                    image_path = str(provider_cache_path)
+                    if not is_valid_image_file(image_path):
+                        try:
+                            image_path = self.cache_provider_result(
+                                ProviderResult(match.provider, match.art_name, data, match.system), cache_source
+                            )
+                        except Exception:
+                            continue
             for size in needed_sizes[relative_key]:
                 key = (relative_key, size)
                 existing_item = existing_items.get(key)
@@ -6050,7 +6549,8 @@ class ThumbnailScraperApp(tk.Tk):
                 )
 
         return {
-            "files": file_total,
+            "cancelled": cancelled(),
+            "files": files_found,
             "matched_files": matched_files,
             "provider_matches": provider_matches,
             "additions": additions,
@@ -6075,7 +6575,10 @@ class ThumbnailScraperApp(tk.Tk):
         self.save_settings()
         self.scan_running = False
         self.scan_sd_button.configure(state="normal")
-        self.status_var.set(f"SD scan complete. Added {len(additions)} custom artwork entries.")
+        if result.get("cancelled"):
+            self.status_var.set(f"SD scan cancelled. Added {len(additions)} custom artwork entries.")
+        else:
+            self.status_var.set(f"SD scan complete. Added {len(additions)} custom artwork entries.")
         self.show_sd_scan_results(result)
 
     def fail_sd_scan(self, error: Exception):
@@ -6489,7 +6992,11 @@ class ThumbnailScraperApp(tk.Tk):
             )
             messagebox.showinfo(APP_NAME, message)
             return
-        missing = [item.new_code for _index, item in selected_items if not item.image_path]
+        missing = [
+            item.new_code
+            for _index, item in selected_items
+            if not item.image_path or not Path(item.image_path).is_file()
+        ]
         if missing:
             messagebox.showwarning(APP_NAME, "Set an image for each entry before building the art pack.")
             return
@@ -6569,6 +7076,9 @@ class ThumbnailScraperApp(tk.Tk):
             run_dir = None
             made_mirrored = 0
             made_custom = 0
+            failed: list[str] = []
+            last_image_path: str | None = None
+            last_image = None
             try:
                 run_dir = self.output_run_dir()
                 total = len(tasks)
@@ -6580,7 +7090,15 @@ class ThumbnailScraperApp(tk.Tk):
                         total,
                         f"{task['name']}  →  {task['target_relative']}",
                     )
-                    with Image.open(task["image_path"]) as source_image:
+                    try:
+                        if last_image is not None and task["image_path"] == last_image_path:
+                            source_image = last_image
+                        else:
+                            with Image.open(task["image_path"]) as opened:
+                                opened.load()
+                                source_image = opened.copy()
+                            last_image = source_image
+                            last_image_path = task["image_path"]
                         thumb = crop_image(
                             source_image,
                             (task["width"], task["height"]),
@@ -6588,6 +7106,16 @@ class ThumbnailScraperApp(tk.Tk):
                         )
                         target = run_dir / Path(task["target_relative"])
                         write_ezflash_bmp(thumb, target)
+                    except Exception as exc:
+                        failed.append(f"{task['name']}: {exc}")
+                        self.queue_operation_progress(
+                            "custom_art_progress_window",
+                            f"Building thumbnail {index:,} of {total:,}",
+                            index,
+                            total,
+                            f"Failed {task['name']}: {exc}",
+                        )
+                        continue
                     if task["mirrored"]:
                         made_mirrored += 1
                     else:
@@ -6601,8 +7129,8 @@ class ThumbnailScraperApp(tk.Tk):
                     )
                 self.after(
                     0,
-                    lambda result_dir=run_dir, mirrored=made_mirrored, custom=made_custom: self.finish_custom_art_output(
-                        result_dir, mirrored, custom, layout, None
+                    lambda result_dir=run_dir, mirrored=made_mirrored, custom=made_custom, failed_count=len(failed): self.finish_custom_art_output(
+                        result_dir, mirrored, custom, layout, None, failed_count=failed_count
                     ),
                 )
             except Exception as exc:
@@ -6622,6 +7150,7 @@ class ThumbnailScraperApp(tk.Tk):
         made_custom: int,
         layout: str,
         error: Exception | None,
+        failed_count: int = 0,
     ):
         self.close_operation_progress("custom_art_progress_window")
         self.custom_build_running = False
@@ -6638,6 +7167,8 @@ class ThumbnailScraperApp(tk.Tk):
             if layout == "Mirrored"
             else "\nOutput layout: legacy CUSTOM."
         )
+        if failed_count:
+            extra += f"\nFailed entries: {failed_count}."
         messagebox.showinfo(APP_NAME, f"Art pack created:\n{run_dir}{extra}")
 
     def update_preview(self):
@@ -6720,6 +7251,8 @@ class ThumbnailScraperApp(tk.Tk):
             self.providers.local_art_files = []
             self.providers.local_art_indexes_by_system = {}
             self.providers.local_art_token_indexes_by_system = {}
+            self.providers._local_art_tokens_by_path = {}
+            self.providers._local_art_data_cache = {}
             self.update_local_pack_label()
             self.save_settings()
             self.on_source_change()
@@ -6773,10 +7306,15 @@ class ThumbnailScraperApp(tk.Tk):
             run_dir = self.output_run_dir()
             cache = self.base_dir / CACHE_FOLDER_NAME / "libretro_nointro_gba_library.json"
             library = load_gba_library(cache)
-            exception_title_keys = {
-                clean_title(rule.title).lower()
-                for rule in self.exceptions
-            }
+            # Precompute exception lookups once (clean_title per rule per
+            # library entry was repeated work for every build).
+            rules_by_title_key: dict[str, list] = {}
+            rule_by_title_size: dict[tuple[str, str], object] = {}
+            for rule in self.exceptions:
+                rule_key = clean_title(rule.title).lower()
+                rules_by_title_key.setdefault(rule_key, []).append(rule)
+                rule_by_title_size.setdefault((rule_key, rule.size), rule)
+            exception_title_keys = set(rules_by_title_key)
             if self.exceptions_only_var.get():
                 library = [
                     entry
@@ -6789,7 +7327,8 @@ class ThumbnailScraperApp(tk.Tk):
                 return
             tasks = []
             for entry in library:
-                rules = self.exception_rules_for(entry.title)
+                entry_key = clean_title(entry.title).lower()
+                rules = rules_by_title_key.get(entry_key, [])
                 region_included = bool(title_regions(entry.title) & allowed)
                 if not region_included and not rules:
                     continue
@@ -6800,7 +7339,7 @@ class ThumbnailScraperApp(tk.Tk):
                     for rule in rules:
                         tasks.append((entry, rule.size, rule))
                 else:
-                    tasks.append((entry, selected_size_name, self.exception_for(entry.title, selected_size_name)))
+                    tasks.append((entry, selected_size_name, rule_by_title_size.get((entry_key, selected_size_name))))
                     for rule in rules:
                         if rule.size != selected_size_name:
                             tasks.append((entry, rule.size, rule))
@@ -6897,7 +7436,15 @@ class ThumbnailScraperApp(tk.Tk):
                         else:
                             provider = rule.provider
                             libretro_source = rule.source or self.build_libretro_source_var.get()
-                            result = self.providers.search(provider, rule.title, libretro_source=libretro_source)
+                            try:
+                                # An explicit exception pins its provider; the
+                                # global local-pack preference must not override it.
+                                result = self.providers.search(
+                                    provider, rule.title, libretro_source=libretro_source,
+                                    allow_local_priority=False,
+                                )
+                            except TypeError:
+                                result = self.providers.search(provider, rule.title, libretro_source=libretro_source)
                             image = Image.open(io.BytesIO(result.image_data))
                     else:
                         if index in prefetched_images:
@@ -6926,7 +7473,12 @@ class ThumbnailScraperApp(tk.Tk):
                         else:
                             result = self.providers.search(self.build_provider_var.get(), entry.title, libretro_source=self.build_libretro_source_var.get())
                             image = Image.open(io.BytesIO(result.image_data))
-                    thumb = crop_image(image, (w, h), crop)
+                    try:
+                        thumb = crop_image(image, (w, h), crop)
+                    finally:
+                        close_image = getattr(image, "close", None)
+                        if callable(close_image):
+                            close_image()
                     write_ezflash_bmp(thumb, output_path_for_code(output_root, entry.code))
                     made += 1
                 except Exception as exc:
@@ -6958,8 +7510,12 @@ class ThumbnailScraperApp(tk.Tk):
             self.after(0, finish_build_ui)
 
     def _provider_credentials_snapshot(self) -> tuple[str, ...]:
-        names = ("tgdb_key_var", "ss_dev_id_var", "ss_dev_pass_var", "ss_user_var", "ss_pass_var", "igdb_client_var", "igdb_secret_var")
-        return tuple(getattr(self, name).get().strip() for name in names)
+        names = ("tgdb_key_var", "ss_dev_id_var", "ss_dev_pass_var", "ss_user_var", "ss_pass_var", "igdb_client_var", "igdb_secret_var", "igdb_token_var")
+        snapshot = []
+        for name in names:
+            var = getattr(self, name, None)
+            snapshot.append(var.get().strip() if var is not None else "")
+        return tuple(snapshot)
 
     def _load_settings(self):
         if not self.config_path.exists():
@@ -7080,7 +7636,7 @@ class ThumbnailScraperApp(tk.Tk):
             "custom_art": [asdict(item) for item in self.custom_roms],
             "custom_output_layout": self.custom_output_layout_var.get(),
         }
-        self.config_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        write_json_atomic(self.config_path, data)
         # Preserve provider metadata caches for ordinary UI preference changes.
         # Invalidate them only when the provider credentials actually change; the
         # region controls can be clicked frequently and must not force new requests.
@@ -7093,6 +7649,10 @@ class ThumbnailScraperApp(tk.Tk):
             providers._igdb_platform_ids.clear()
             providers._igdb_platform_catalog = None
             providers._screenscraper_system_records = None
+            providers._igdb_auth_failure = None
+            providers._igdb_catalog_failure = None
+            providers._ss_systems_failure = None
+            providers._tgdb_platforms_failure = None
         self._saved_provider_credentials = current_credentials
         self.status_var.set("Saved.")
 

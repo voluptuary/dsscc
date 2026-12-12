@@ -54,8 +54,10 @@ class ProviderFallbackChainTests(unittest.TestCase):
         response.__enter__ = Mock(return_value=response)
         response.__exit__ = Mock(return_value=False)
         response.read.return_value = b'{"ok": true}'
+        opener = Mock()
+        opener.open.return_value = response
 
-        with patch.object(APP_MODULE.urllib.request, "urlopen", return_value=response):
+        with patch.object(APP_MODULE.urllib.request, "build_opener", return_value=opener):
             payload = APP_MODULE.request_json("https://api.example/data")
 
         self.assertEqual(payload, {"ok": True})
@@ -74,8 +76,10 @@ class ProviderFallbackChainTests(unittest.TestCase):
                 response.__enter__ = Mock(return_value=response)
                 response.__exit__ = Mock(return_value=False)
                 response.read.return_value = b"x" * 9
+                opener = Mock()
+                opener.open.return_value = response
                 with patch.object(APP_MODULE, "MAX_PROVIDER_JSON_BYTES", 8), patch.object(
-                    APP_MODULE.urllib.request, "urlopen", return_value=response
+                    APP_MODULE.urllib.request, "build_opener", return_value=opener
                 ):
                     with self.assertRaisesRegex(ValueError, "exceeds the 10 MiB limit"):
                         request_method(*args)

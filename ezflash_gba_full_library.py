@@ -16,12 +16,14 @@ from ezflash_gba_thumbs import (
     http_get,
     load_libretro_index,
     output_path_for_code,
+    precompute_name_index,
     prepare_image,
     positive_dimension,
     non_negative_int,
     validate_output_size,
     write_ezflash_bmp,
 )
+from thumbnail_image_data import is_valid_kernel_thumbnail_file
 from json_cache import write_json_atomic
 
 
@@ -138,13 +140,16 @@ def main(argv: list[str] | None = None) -> int:
     failed = 0
 
     print(f"Loaded {len(library)} GBA library entries.")
+    name_index = precompute_name_index(boxart_index)
     for index, entry in enumerate(library, start=1):
         out_path = output_path_for_code(output_root, entry.code)
-        if out_path.exists() and not args.overwrite:
+        if out_path.exists() and not args.overwrite and is_valid_kernel_thumbnail_file(
+            out_path, (args.width, args.height)
+        ):
             skipped += 1
             continue
 
-        art_name = find_boxart_name(entry, boxart_index)
+        art_name = find_boxart_name(entry, boxart_index, name_index)
         if not art_name:
             print(f"miss: {entry.title} ({entry.code})")
             missed += 1
@@ -155,7 +160,7 @@ def main(argv: list[str] | None = None) -> int:
             image_data = http_get(LIBRETRO_RAW.format(name=url_name))
             image = prepare_image(image_data, args.width, args.height, "cover", (0.0, 0.5))
             write_ezflash_bmp(image, out_path)
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
             print(f"fail: {entry.title} ({entry.code}): {exc}")
             failed += 1
             continue

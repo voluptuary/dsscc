@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 import urllib.error
 from dataclasses import dataclass
@@ -24,7 +25,14 @@ from ezflash_gba_thumbs import (
 
 DEFAULT_WIDTH = 80
 DEFAULT_HEIGHT = 80
-IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".gif", ".tif", ".tiff", ".avif"}
+
+from thumbnail_image_data import is_valid_kernel_thumbnail_file
+
+_VARIANT_RE = re.compile(
+    r"\b(?:alpha|beta|proto(?:type)?|demo|sample|unl|unlicensed|hack|mod|bootleg|pirate|translation|homebrew|trainer|patched|alt|alternate|alternative)\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -43,8 +51,16 @@ def iter_art_files(pack_root: Path) -> tuple[list[ArtFile], list[ArtFile]]:
     for path in sorted(pack_root.rglob("*")):
         if path.suffix.lower() not in IMAGE_EXTENSIONS:
             continue
-        relative_parts = {part.lower() for part in path.relative_to(pack_root).parts}
-        art = ArtFile(path=path, title=clean_title(path.name), is_europe="europe" in relative_parts)
+        relative_parts = {
+            token
+            for part in path.relative_to(pack_root).parts
+            for token in re.findall(r"[^\W_]+", part.casefold(), flags=re.UNICODE)
+        }
+        art = ArtFile(
+            path=path,
+            title=clean_title(path.name),
+            is_europe=bool(relative_parts & {"europe", "eur", "eu"}),
+        )
         if art.is_europe:
             europe_files.append(art)
         else:
@@ -52,29 +68,54 @@ def iter_art_files(pack_root: Path) -> tuple[list[ArtFile], list[ArtFile]]:
     return primary_files, europe_files
 
 
+def _index_key(title: str) -> str:
+    # Titles with no alphanumeric content (pure punctuation/CJK before the
+    # unicode-aware normalization) must not all collide on the "" key.
+    return normalize_for_match(title) or title.casefold()
+
+
+def _variant_penalty(art: ArtFile) -> int:
+    return 1 if _VARIANT_RE.search(art.path.name) else 0
+
+
+def _static_preference(art: ArtFile) -> tuple:
+    return (
+        _variant_penalty(art),
+        "(alt)" in art.path.name.casefold(),
+        "(usa)" not in art.path.name.casefold(),
+        art.path.name.casefold(),
+    )
+
+
 def build_art_index(art_files: list[ArtFile]) -> dict[str, list[ArtFile]]:
     index: dict[str, list[ArtFile]] = {}
     for art in art_files:
-        index.setdefault(normalize_for_match(art.title), []).append(art)
+        index.setdefault(_index_key(art.title), []).append(art)
+    for candidates in index.values():
+        candidates.sort(key=_static_preference)
     return index
 
 
 def choose_preferred_art(candidates: list[ArtFile]) -> ArtFile:
-    return sorted(
-        candidates,
-        key=lambda art: (
-            "(alt)" in art.path.name.casefold(),
-            "(usa)" not in art.path.name.casefold(),
-            art.path.name.casefold(),
-        ),
-    )[0]
+    return min(candidates, key=_static_preference)
 
 
 def find_best_art(title: str, art_index: dict[str, list[ArtFile]]) -> ArtFile | None:
-    normalized_title = normalize_for_match(title)
+    normalized_title = _index_key(title)
     exact_candidates = art_index.get(normalized_title)
     if exact_candidates:
-        return choose_preferred_art(exact_candidates)
+        # Region-mismatched and non-retail variants lose to a matching retail
+        # release even inside the exact-normalized bucket.
+        return min(
+            exact_candidates,
+            key=lambda art: (
+                regions_conflict(title, f"{art.path.name} {art.title}"),
+                _variant_penalty(art),
+                "(alt)" in art.path.name.casefold(),
+                "(usa)" not in art.path.name.casefold(),
+                art.path.name.casefold(),
+            ),
+        )
 
     best_score = 0.0
     best_art: ArtFile | None = None
@@ -96,7 +137,7 @@ def find_best_art(title: str, art_index: dict[str, list[ArtFile]]) -> ArtFile | 
             best_score = score
             best_art = art
 
-    return best_art if best_score >= 3.85 else None
+    return best_art if best_score >= 2.2 else None
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -161,7 +202,9 @@ def main(argv: list[str] | None = None) -> int:
 
     for entry in library:
         out_path = output_path_for_code(output_root, entry.code)
-        if out_path.exists() and not args.overwrite:
+        if out_path.exists() and not args.overwrite and is_valid_kernel_thumbnail_file(
+            out_path, (args.width, args.height)
+        ):
             skipped += 1
             continue
 
@@ -176,7 +219,7 @@ def main(argv: list[str] | None = None) -> int:
             image_data = art.path.read_bytes()
             image = prepare_image(image_data, args.width, args.height, "cover", (0.5, 0.5))
             write_ezflash_bmp(image, out_path)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             print(f"fail: {entry.title} ({entry.code}) from {art.path.name}: {exc}")
             failed += 1
             continue

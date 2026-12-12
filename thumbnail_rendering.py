@@ -8,7 +8,7 @@ that genuine black details are not mistaken for the canvas.
 
 from __future__ import annotations
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 
 SQUARE_BOX_SIZE = (80, 80)
@@ -25,17 +25,33 @@ def should_fit_art(image: Image.Image, size: tuple[int, int]) -> bool:
     return abs((image.width / image.height) - 1.0) > SQUARE_ASPECT_TOLERANCE
 
 
+_LUT_LT8 = tuple(255 if value < 8 else 0 for value in range(256))
+_LUT_LIFT = tuple(8 if value < 8 else value for value in range(256))
+_LUT_OPAQUE = tuple(255 if value >= 128 else 0 for value in range(256))
+
+
 def _avoid_transparent_black(image: Image.Image) -> Image.Image:
-    """Adjust visible pixels whose RGB555 value would be 0 to RGB 8,8,8."""
-    pixels = image.load()
-    for y in range(image.height):
-        for x in range(image.width):
-            r, g, b, a = pixels[x, y]
-            # The BMP writer discards RGB's low three bits. Any opaque color
-            # with all channels below 8 would consequently become the key color.
-            if a >= 128 and (r >> 3) == 0 and (g >> 3) == 0 and (b >> 3) == 0:
-                pixels[x, y] = (8, 8, 8, a)
-    return image
+    """Adjust visible pixels whose RGB555 value would be 0 to RGB 8,8,8.
+
+    The BMP writer discards RGB's low three bits, so any opaque color with
+    all channels below 8 would become the transparent key color. Whole-image
+    channel operations keep this off the per-pixel Python path.
+    """
+    red, green, blue, alpha = image.split()
+    near_black = ImageChops.multiply(
+        ImageChops.multiply(red.point(_LUT_LT8), green.point(_LUT_LT8)),
+        ImageChops.multiply(blue.point(_LUT_LT8), alpha.point(_LUT_OPAQUE)),
+    )
+    lifted = Image.merge(
+        "RGBA",
+        (
+            red.point(_LUT_LIFT),
+            green.point(_LUT_LIFT),
+            blue.point(_LUT_LIFT),
+            alpha,
+        ),
+    )
+    return Image.composite(lifted, image, near_black)
 
 
 def fit_image_to_canvas(
