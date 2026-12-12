@@ -1,0 +1,27 @@
+name: Build and test native port
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "native/**"
+      - ".github/workflows/native.yml"
+  pull_request:
+    paths:
+      - "native/**"
+      - ".github/workflows/native.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure (MSVC)
+        run: cmake -S native -B build-native -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build-native --config Release
+      - name: Test
+        run: ctest --test-dir build-native -C Release --output-on-failure
