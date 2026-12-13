@@ -120,6 +120,19 @@ enum {
     IDC_SET_SHOW_TGDB, IDC_SET_SHOW_IGDB_SECRET, IDC_SET_SHOW_SS_PASS,
     IDC_SET_SHOW_SS_PASS2, IDC_SET_LINK_TGDB, IDC_SET_LINK_IGDB, IDC_SET_LINK_SS,
     IDC_I_ZOOM_VAL, IDC_I_MOVEX_VAL, IDC_I_MOVEY_VAL,
+    /* Search-tab Game Regions checkboxes (carried over from GBA Pack) */
+    IDC_S_REGION_USA, IDC_S_REGION_EU, IDC_S_REGION_JP, IDC_S_REGION_OTHER,
+    /* Heading/label IDs used by the responsive layout */
+    IDC_S_H_RESULTS,
+    IDC_S_CROP_L0, IDC_S_CROP_L1, IDC_S_CROP_L2,
+    IDC_C_H_PREVIEW, IDC_C_L_THUMB, IDC_C_L_NAME, IDC_C_L_LAYOUT,
+    IDC_C_L_LAYOUTDESC, IDC_C_CROP_L0, IDC_C_CROP_L1, IDC_C_CROP_L2,
+    IDC_E_DESC, IDC_SET_HELP, IDC_C_DESC, IDC_E_FOLDER_LBL,
+    IDC_C_MIDSCROLL, IDC_S_H_CROP, IDC_B_H_CROP,
+    IDC_B_CROP_L0, IDC_B_CROP_L1, IDC_B_CROP_L2,
+    IDC_I_H_CROP, IDC_I_L_SIZE, IDC_I_CROP_L0, IDC_I_CROP_L1, IDC_I_CROP_L2,
+    IDC_SET_L0, IDC_SET_L1, IDC_SET_L2, IDC_SET_L3,
+    IDC_SET_L4, IDC_SET_L5, IDC_SET_L6, IDC_SET_L7,
 };
 
 /* ------------------------------------------------------------------ */
@@ -230,6 +243,8 @@ static int theme_is_accent(int id) {
 static int theme_keep_native_checkbox(int id) {
     return id == IDC_B_REGION_USA || id == IDC_B_REGION_EU ||
            id == IDC_B_REGION_JP || id == IDC_B_REGION_OTHER ||
+           id == IDC_S_REGION_USA || id == IDC_S_REGION_EU ||
+           id == IDC_S_REGION_JP || id == IDC_S_REGION_OTHER ||
            id == IDC_B_EXC_ONLY;
 }
 
@@ -276,6 +291,14 @@ static HWND make_label(const char *utf8, int x, int y, int w, int h, HWND parent
 /* Section heading (Python Section.TLabel: Segoe UI 12 bold, white). */
 static HWND make_heading(const char *utf8, int x, int y, int w, int h, HWND parent) {
     HWND hwnd = make_label(utf8, x, y, w, h, parent, -1);
+    if (hwnd && g_theme_font_section) {
+        SendMessageW(hwnd, WM_SETFONT, (WPARAM)g_theme_font_section, TRUE);
+    }
+    return hwnd;
+}
+
+static HWND make_heading_id(const char *utf8, int x, int y, int w, int h, HWND parent, int id) {
+    HWND hwnd = make_label(utf8, x, y, w, h, parent, id);
     if (hwnd && g_theme_font_section) {
         SendMessageW(hwnd, WM_SETFONT, (WPARAM)g_theme_font_section, TRUE);
     }
@@ -502,6 +525,16 @@ typedef struct {
     int gba_scroll_offset;
     int gba_scroll_max;
     HWND gba_scroll_bar;
+    /* Custom Pack middle column (scrolls only when it exceeds the pane) */
+    HWND *cust_scroll_items;
+    RECT *cust_scroll_orig;
+    size_t cust_scroll_count;
+    int cust_scroll_offset;
+    int cust_scroll_max;
+    int cust_content_max;
+    HWND cust_scroll_bar;
+    int cust_scroll_dx;
+    int cust_scroll_dw;
     /* Unmatched SD-scan games queue */
     struct SdGame { char *title; char *system; char *path; char *relative; } *sd_games;
     size_t sd_games_len;
@@ -560,6 +593,9 @@ typedef struct {
     HWND hdr_version2;
     int pane_y;
     int pane_h;
+    int pane_w;
+    int min_w;
+    int min_h;
     int tabs_top;
     int tab_header_h;
 
@@ -1021,10 +1057,16 @@ static void draw_preview_ex(HWND hwnd, DRAWITEMSTRUCT *draw, HBITMAP bitmap,
     GetObjectW(bitmap, sizeof(bmp_info), &bmp_info);
     int dst_w = rect.right - rect.left;
     int dst_h = rect.bottom - rect.top;
-    int scaled_w = bmp_info.bmWidth * 3;
-    int scaled_h = bmp_info.bmHeight * 3;
-    if (scaled_w > dst_w) scaled_w = dst_w;
-    if (scaled_h > dst_h) scaled_h = dst_h;
+    /* Scale by up to 3x like the Python preview, preserving aspect. */
+    double scale = 3.0;
+    if (bmp_info.bmWidth > 0 && bmp_info.bmWidth * scale > (double)dst_w)
+        scale = (double)dst_w / (double)bmp_info.bmWidth;
+    if (bmp_info.bmHeight > 0 && bmp_info.bmHeight * scale > (double)dst_h)
+        scale = (double)dst_h / (double)bmp_info.bmHeight;
+    int scaled_w = (int)(bmp_info.bmWidth * scale);
+    int scaled_h = (int)(bmp_info.bmHeight * scale);
+    if (scaled_w < 1) scaled_w = 1;
+    if (scaled_h < 1) scaled_h = 1;
     int dx = rect.left + (dst_w - scaled_w) / 2;
     int dy = rect.top + (dst_h - scaled_h) / 2;
     HDC mem = CreateCompatibleDC(dc);
@@ -1054,6 +1096,7 @@ static char *current_crop_json(HWND pane, int zoom_id, int move_x_id, int move_y
 
 static void refresh_build_preview(void);
 static void refresh_custom_preview(void);
+static void layout_panes(void);
 static void on_custom_selection_changed(void);
 static int g_custom_refreshing = 0;
 static int run_provider_search(const char *provider, const char *query,
@@ -1088,7 +1131,7 @@ static void refresh_custom_preview(void) {
             set_text(g_app.custom_preview_info, "Select an entry to preview its image.");
         }
         if (preview) InvalidateRect(preview, NULL, TRUE);
-        return;
+        layout_panes(); return;
     }
     int entry_index = selected[0];
     {
@@ -1103,7 +1146,7 @@ static void refresh_custom_preview(void) {
         free(crop);
     }
     free(selected);
-    if (entry_index < 0 || (size_t)entry_index >= g_app.customs_len) return;
+    if (entry_index < 0 || (size_t)entry_index >= g_app.customs_len) { layout_panes(); return; }
     CustomEntry *entry = &g_app.customs[entry_index];
     if (!entry->image_path || !entry->image_path[0]) {
         char info[700];
@@ -1111,7 +1154,7 @@ static void refresh_custom_preview(void) {
                  entry->new_code ? entry->new_code : "");
         if (g_app.custom_preview_info) set_text(g_app.custom_preview_info, info);
         if (preview) InvalidateRect(preview, NULL, TRUE);
-        return;
+        layout_panes(); return;
     }
     uint8_t *data = NULL;
     size_t len = 0;
@@ -1124,7 +1167,7 @@ static void refresh_custom_preview(void) {
         snprintf(info, sizeof(info), "Could not preview image: %s", entry->image_path);
         if (g_app.custom_preview_info) set_text(g_app.custom_preview_info, info);
         if (preview) InvalidateRect(preview, NULL, TRUE);
-        return;
+        layout_panes(); return;
     }
     free(data);
     g_app.custom_has_source = 1;
@@ -1164,6 +1207,7 @@ static void refresh_custom_preview(void) {
         if (g_app.custom_preview_info) set_text(g_app.custom_preview_info, info);
     }
     if (preview) InvalidateRect(preview, NULL, TRUE);
+    layout_panes();
 }
 
 static void on_custom_selection_changed(void) {
@@ -1236,6 +1280,7 @@ static void refresh_search_preview(void) {
         HWND info = GetDlgItem(g_app.panes[1], IDC_S_PREVIEW_INFO);
         if (info) set_text(info, "");
         InvalidateRect(preview, NULL, TRUE);
+        layout_panes();
         return;
     }
     char *size_text = combo_text(GetDlgItem(g_app.panes[1], IDC_S_SIZE));
@@ -1271,6 +1316,7 @@ static void refresh_search_preview(void) {
         }
     }
     InvalidateRect(preview, NULL, TRUE);
+    layout_panes();
 }
 
 static void refresh_converter_preview(void) {
@@ -3524,6 +3570,80 @@ static void gba_scroll_apply(void) {
     }
 }
 
+/* Track a control for manual scrolling of the Custom middle column.
+ * The scrollbar is only shown when the column exceeds the pane. */
+static void cust_scroll_track(HWND pane, HWND hwnd) {
+    if (!hwnd) return;
+    RECT rect;
+    GetWindowRect(hwnd, &rect);
+    MapWindowPoints(HWND_DESKTOP, pane, (LPPOINT)&rect, 2);
+    HWND *items = realloc(g_app.cust_scroll_items, (g_app.cust_scroll_count + 1) * sizeof(HWND));
+    RECT *orig = realloc(g_app.cust_scroll_orig, (g_app.cust_scroll_count + 1) * sizeof(RECT));
+    if (!items || !orig) return;
+    g_app.cust_scroll_items = items;
+    g_app.cust_scroll_orig = orig;
+    g_app.cust_scroll_items[g_app.cust_scroll_count] = hwnd;
+    g_app.cust_scroll_orig[g_app.cust_scroll_count] = rect;
+    g_app.cust_scroll_count++;
+    if (rect.bottom > g_app.cust_content_max) g_app.cust_content_max = rect.bottom;
+}
+
+static double cust_y_scale(void) {
+    int vh = g_app.pane_h - 130;
+    int full = g_app.cust_content_max - 72;
+    if (vh < 60) vh = 60;
+    if (full <= 0 || vh >= full) return 1.0;
+    double ys = (double)vh / (double)full;
+    return ys < 0.84 ? 0.84 : ys;
+}
+
+static void cust_scroll_apply(void) {
+    double ys = cust_y_scale();
+    g_app.cust_scroll_max = 72 + (int)((g_app.cust_content_max - 72) * ys);
+    int vh = g_app.pane_h - 130;
+    if (vh < 60) vh = 60;
+    if (g_app.cust_scroll_offset < 0) g_app.cust_scroll_offset = 0;
+    int max_off = g_app.cust_scroll_max - (g_app.pane_h - 58);
+    if (max_off < 0) max_off = 0;
+    if (g_app.cust_scroll_offset > max_off) g_app.cust_scroll_offset = max_off;
+    for (size_t i = 0; i < g_app.cust_scroll_count; i++) {
+        RECT *r = &g_app.cust_scroll_orig[i];
+        int w = (r->right - r->left) + g_app.cust_scroll_dw;
+        if (w < 40) w = 40;
+        int top = 72 + (int)((r->top - 72) * ys) - g_app.cust_scroll_offset;
+        int bottom = top + (r->bottom - r->top);
+        /* Hide items outside (or straddling) the middle viewport so they
+         * do not paint fragments over the heading/footer areas. The
+         * Cancel Scan button stays hidden unless a scan is running. */
+        int outside = top < 72 || bottom > g_app.pane_h - 52;
+        UINT flags = SWP_NOZORDER | SWP_NOACTIVATE;
+        if (outside) {
+            flags |= SWP_HIDEWINDOW;
+        } else if (GetDlgCtrlID(g_app.cust_scroll_items[i]) != IDC_C_SCAN_CANCEL) {
+            flags |= SWP_SHOWWINDOW;
+        }
+        SetWindowPos(g_app.cust_scroll_items[i], NULL,
+                     r->left + g_app.cust_scroll_dx, top,
+                     w, r->bottom - r->top, flags);
+    }
+    if (g_app.cust_scroll_bar) {
+        SCROLLINFO info;
+        memset(&info, 0, sizeof(info));
+        info.cbSize = sizeof(info);
+        info.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+        info.nMin = 0;
+        info.nMax = g_app.cust_scroll_max - 72;
+        if (info.nMax < 0) info.nMax = 0;
+        info.nPage = vh;
+        info.nPos = g_app.cust_scroll_offset;
+        SetScrollInfo(g_app.cust_scroll_bar, SB_CTL, &info, TRUE);
+        ShowWindow(g_app.cust_scroll_bar, max_off > 0 ? SW_SHOW : SW_HIDE);
+    }
+    /* Moved owner-drawn controls can leave ghost fragments under some
+     * window managers; repaint the pane surface after scrolling. */
+    if (g_app.panes[2]) InvalidateRect(g_app.panes[2], NULL, TRUE);
+}
+
 static void gallery_clear(void) {
     for (size_t i = 0; i < g_gallery_count; i++) {
         if (g_gallery_bitmaps[i]) DeleteObject(g_gallery_bitmaps[i]);
@@ -3809,6 +3929,24 @@ static void build_search_pane(HWND pane) {
     h = make_button("Move Down", 152, y + 26, 104, 22, pane, IDC_S_REGION_DOWN); scroll_track(pane, h);
     h = make_button("Toggle Region", 152, y + 52, 104, 22, pane, IDC_S_REGION_TOGGLE); scroll_track(pane, h);
     y += 84;
+    h = make_heading("Regions", 6, y, 252, 22, pane); scroll_track(pane, h); y += 28;
+    h = make_label("Game Regions", 6, y, 252, 18, pane, -1); scroll_track(pane, h); y += 22;
+    {
+        const char *s_region_names[] = {"USA", "Europe", "Japan", "Other"};
+        int s_region_ids[] = {IDC_S_REGION_USA, IDC_S_REGION_EU, IDC_S_REGION_JP, IDC_S_REGION_OTHER};
+        for (int i = 0; i < 4; i++) {
+            wchar_t *wide = utf8_to_wide(s_region_names[i]);
+            HWND check = make_control(L"BUTTON", wide ? wide : L"",
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                      6, y, 244, 22, pane, s_region_ids[i]);
+            free(wide);
+            SendMessageW(check, BM_SETCHECK,
+                         g_app.region_enabled[i] ? BST_CHECKED : BST_UNCHECKED, 0);
+            scroll_track(pane, check);
+            y += 24;
+        }
+    }
+    y += 10;
     h = make_label("Game", 6, y, 252, 18, pane, -1); scroll_track(pane, h); y += 22;
     h = make_control(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER,
                      6, y, 244, 24, pane, IDC_S_QUERY);
@@ -3851,15 +3989,16 @@ static void build_search_pane(HWND pane) {
     make_label_muted("", cx, info_y, 420, 20, pane, IDC_S_PREVIEW_INFO);
     make_control(L"msctls_progress32", L"", WS_CHILD | PBS_MARQUEE,
                  cx, info_y + 24, 240, 16, pane, IDC_S_LOADBAR);
-    make_heading("Crop", cx, info_y + 52, 420, 22, pane);
+    make_heading_id("Crop", cx, info_y + 52, 420, 22, pane, IDC_S_H_CROP);
     struct { const char *label; int slider_id; int value_id; int lo; int hi; int pos; } crops[] = {
         {"Zoom", IDC_S_ZOOM, IDC_S_ZOOM_VAL, 100, 300, 100},
         {"Move X", IDC_S_MOVEX, IDC_S_MOVEX_VAL, 0, 200, 100},
         {"Move Y", IDC_S_MOVEY, IDC_S_MOVEY_VAL, 0, 200, 100},
     };
+    static const int s_crop_label_ids[3] = {IDC_S_CROP_L0, IDC_S_CROP_L1, IDC_S_CROP_L2};
     for (size_t i = 0; i < sizeof(crops) / sizeof(crops[0]); i++) {
         int bx = cx + (int)i * 147;
-        make_label(crops[i].label, bx, info_y + 80, 70, 18, pane, -1);
+        make_label(crops[i].label, bx, info_y + 80, 70, 18, pane, s_crop_label_ids[i]);
         make_label(i == 0 ? "1.00" : "0", bx + 90, info_y + 80, 50, 18, pane, crops[i].value_id);
         make_trackbar(pane, crops[i].slider_id, bx, info_y + 100, 135,
                       crops[i].lo, crops[i].hi, crops[i].pos);
@@ -3867,7 +4006,7 @@ static void build_search_pane(HWND pane) {
 
     /* Right column: search results gallery. */
     int rx = 728;
-    make_heading("Search Results", rx, 2, 380, 22, pane);
+    make_heading_id("Search Results", rx, 2, 380, 22, pane, IDC_S_H_RESULTS);
     HWND results = make_control(L"LISTBOX", L"",
                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER |
                                 LBS_NOTIFY | LBS_HASSTRINGS | WS_VSCROLL | LBS_OWNERDRAWFIXED,
@@ -3891,14 +4030,19 @@ static const char *const REGION_NAMES[4] = {"USA", "Europe", "Japan", "Other"};
 /* Keeps the GBA checkboxes and the Search priority list in sync with the
  * shared region_order/region_enabled state. */
 static void sync_region_ui(void) {
-    static const int check_ids[4] = {IDC_B_REGION_USA, IDC_B_REGION_EU,
-                                     IDC_B_REGION_JP, IDC_B_REGION_OTHER};
-    for (int i = 0; i < 4; i++) {
-        HWND check = GetDlgItem(g_app.panes[0], check_ids[i]);
-        if (check) {
-            SendMessageW(check, BM_SETCHECK,
-                         g_app.region_enabled[i] ? BST_CHECKED : BST_UNCHECKED, 0);
+    static const int check_specs[2][5] = {
+        {0, IDC_B_REGION_USA, IDC_B_REGION_EU, IDC_B_REGION_JP, IDC_B_REGION_OTHER},
+        {1, IDC_S_REGION_USA, IDC_S_REGION_EU, IDC_S_REGION_JP, IDC_S_REGION_OTHER}};
+    for (int s = 0; s < 2; s++) {
+        for (int i = 0; i < 4; i++) {
+            HWND check = GetDlgItem(g_app.panes[check_specs[s][0]], check_specs[s][1 + i]);
+            if (check) {
+                SendMessageW(check, BM_SETCHECK,
+                             g_app.region_enabled[i] ? BST_CHECKED : BST_UNCHECKED, 0);
+            }
         }
+    }
+    for (int i = 0; i < 4; i++) {
         g_app.region_selected[i] = g_app.region_enabled[i];
     }
     static const int list_specs[2][2] = {{1, IDC_S_REGION_LIST}, {0, IDC_B_REGION_LIST}};
@@ -3996,7 +4140,7 @@ static void build_gba_pane(HWND pane) {
     h = make_button("Toggle Region", 144, y + 52, 106, 22, pane, IDC_B_REGION_TOGGLE); gba_scroll_track(pane, h);
 
     g_app.gba_scroll_bar = make_control(L"SCROLLBAR", L"",
-                                        WS_CHILD | SBS_VERT, 262, 2, 14,
+                                        WS_CHILD | SBS_VERT, 254, 2, 14,
                                         g_app.pane_h - 4, pane, IDC_B_LEFTSCROLL);
 
     /* Center column: preview and crop. */
@@ -4013,15 +4157,16 @@ static void build_gba_pane(HWND pane) {
     SendMessageW(loading, PBM_SETBKCOLOR, 0, (LPARAM)THEME_FIELD);
     SendMessageW(loading, PBM_SETBARCOLOR, 0, (LPARAM)THEME_ACCENT);
     (void)loading;
-    make_heading("Preview Crop", cx, 316, 340, 22, pane);
+    make_heading_id("Preview Crop", cx, 316, 340, 22, pane, IDC_B_H_CROP);
     struct { const char *label; int slider_id; int value_id; int lo; int hi; int pos; } crops[] = {
         {"Zoom", IDC_B_ZOOM, IDC_B_ZOOM_VAL, 100, 300, 100},
         {"Move X", IDC_B_MOVEX, IDC_B_MOVEX_VAL, 0, 200, 100},
         {"Move Y", IDC_B_MOVEY, IDC_B_MOVEY_VAL, 0, 200, 100},
     };
     int cy = 344;
+    static const int b_crop_label_ids[3] = {IDC_B_CROP_L0, IDC_B_CROP_L1, IDC_B_CROP_L2};
     for (size_t i = 0; i < sizeof(crops) / sizeof(crops[0]); i++) {
-        make_label(crops[i].label, cx, cy, 120, 18, pane, -1);
+        make_label(crops[i].label, cx, cy, 120, 18, pane, b_crop_label_ids[i]);
         make_label(i == 0 ? "1.00" : "0", cx + 240, cy, 100, 18, pane, crops[i].value_id);
         make_trackbar(pane, crops[i].slider_id, cx, cy + 20, 340,
                       crops[i].lo, crops[i].hi, crops[i].pos);
@@ -4048,7 +4193,7 @@ static void build_custom_pane(HWND pane) {
     make_heading("Artwork Entries", 6, 2, 600, 22, pane);
     make_label_muted("Add artwork for games found on your SD card. 'Mirrored' preserves full game library paths; "
                      "'Custom' uses a single folder with a 255 total file limit.",
-                     6, 30, 1100, 36, pane, -1);
+                     6, 30, 1100, 36, pane, IDC_C_DESC);
 
     /* Left: entries list with column headings. */
     static const char *const custom_titles[] = {"Artwork name", "System", "Size", "Image"};
@@ -4059,38 +4204,45 @@ static void build_custom_pane(HWND pane) {
     /* Middle action column. */
     int ax = 500;
     int ay = 72;
-    make_button("Scan SD Card…", ax, ay, 190, 32, pane, IDC_C_SCAN); ay += 44;
+    HWND mh;
+    mh = make_button("Scan SD Card…", ax, ay, 190, 32, pane, IDC_C_SCAN); cust_scroll_track(pane, mh); ay += 44;
     HWND scan_cancel = make_button("Cancel Scan", ax, ay, 190, 28, pane, IDC_C_SCAN_CANCEL);
-    ShowWindow(scan_cancel, SW_HIDE); ay += 36;
-    make_button("Add ROMs…", ax, ay, 190, 28, pane, IDC_C_ADD_ROMS); ay += 36;
-    make_button("Add Name…", ax, ay, 190, 28, pane, IDC_C_ADD_NAME); ay += 36;
-    make_button("Set Image…", ax, ay, 190, 28, pane, IDC_C_SET_IMAGE); ay += 36;
-    make_button("Remove Selected", ax, ay, 190, 28, pane, IDC_C_REMOVE); ay += 36;
-    make_button("Clear All", ax, ay, 190, 28, pane, IDC_C_CLEAR_ALL); ay += 44;
-    make_label("Thumbnail Size", ax, ay, 190, 18, pane, -1); ay += 22;
+    ShowWindow(scan_cancel, SW_HIDE); cust_scroll_track(pane, scan_cancel); ay += 36;
+    mh = make_button("Add ROMs…", ax, ay, 190, 28, pane, IDC_C_ADD_ROMS); cust_scroll_track(pane, mh); ay += 36;
+    mh = make_button("Add Name…", ax, ay, 190, 28, pane, IDC_C_ADD_NAME); cust_scroll_track(pane, mh); ay += 36;
+    mh = make_button("Set Image…", ax, ay, 190, 28, pane, IDC_C_SET_IMAGE); cust_scroll_track(pane, mh); ay += 36;
+    mh = make_button("Remove Selected", ax, ay, 190, 28, pane, IDC_C_REMOVE); cust_scroll_track(pane, mh); ay += 36;
+    mh = make_button("Clear All", ax, ay, 190, 28, pane, IDC_C_CLEAR_ALL); cust_scroll_track(pane, mh); ay += 44;
+    mh = make_label("Thumbnail Size", ax, ay, 190, 18, pane, IDC_C_L_THUMB); cust_scroll_track(pane, mh); ay += 22;
     HWND size_combo = make_combo(ax, ay, 190, pane, IDC_C_SIZE);
     combo_add(size_combo, "80x80");
     combo_add(size_combo, "120x80");
     SendMessageW(size_combo, CB_SETCURSEL, 0, 0);
+    cust_scroll_track(pane, size_combo);
     ay += 38;
-    make_label("Name (Custom)", ax, ay, 190, 18, pane, -1); ay += 22;
-    make_control(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER,
-                 ax, ay, 190, 24, pane, IDC_C_NAME);
+    mh = make_label("Name (Custom)", ax, ay, 190, 18, pane, IDC_C_L_NAME); cust_scroll_track(pane, mh); ay += 22;
+    mh = make_control(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER,
+                      ax, ay, 190, 24, pane, IDC_C_NAME); cust_scroll_track(pane, mh);
     ay += 34;
-    make_label("Output Layout", ax, ay, 190, 18, pane, -1); ay += 22;
+    mh = make_label("Output Layout", ax, ay, 190, 18, pane, IDC_C_L_LAYOUT); cust_scroll_track(pane, mh); ay += 22;
     HWND layout = make_combo(ax, ay, 190, pane, IDC_C_LAYOUT);
     combo_add(layout, "Mirrored");
     combo_add(layout, "Custom");
     SendMessageW(layout, CB_SETCURSEL, 0, 0);
+    cust_scroll_track(pane, layout);
     ay += 34;
-    make_label_muted("Mirrored artwork follows\ngame library paths.\nCustom artwork uses\none folder and supports\nup to 255 files.",
-                     ax, ay, 190, 88, pane, -1);
+    mh = make_label_muted("Mirrored artwork follows game library paths. Custom artwork uses one folder and supports up to 255 files.",
+                            ax, ay, 190, 88, pane, IDC_C_L_LAYOUTDESC); cust_scroll_track(pane, mh);
     ay += 96;
-    make_button("Apply Name", ax, ay, 190, 28, pane, IDC_C_APPLY_NAME);
+    mh = make_button("Apply Name", ax, ay, 190, 28, pane, IDC_C_APPLY_NAME); cust_scroll_track(pane, mh);
+
+    g_app.cust_scroll_bar = make_control(L"SCROLLBAR", L"",
+                                         WS_CHILD | SBS_VERT, 698, 72, 14,
+                                         g_app.pane_h - 72 - 58, pane, IDC_C_MIDSCROLL);
 
     /* Right column: entry preview and crop. */
     int rx = 714;
-    make_heading("Entry Preview", rx, 72, 340, 22, pane);
+    make_heading_id("Entry Preview", rx, 72, 340, 22, pane, IDC_C_H_PREVIEW);
     /* Python preview label fills the column (pack_propagate False with a
      * large requested size), pushing info/crop below the fold by default. */
     int entry_preview_h = g_app.pane_h - 158;
@@ -4105,9 +4257,10 @@ static void build_custom_pane(HWND pane) {
         {"Move X", IDC_C_MOVEX, IDC_C_MOVEX_VAL, 0, 200, 100},
         {"Move Y", IDC_C_MOVEY, IDC_C_MOVEY_VAL, 0, 200, 100},
     };
+    static const int c_crop_label_ids[3] = {IDC_C_CROP_L0, IDC_C_CROP_L1, IDC_C_CROP_L2};
     for (size_t i = 0; i < sizeof(crops) / sizeof(crops[0]); i++) {
         int bx = rx + (int)i * 132;
-        make_label(crops[i].label, bx, entry_info_y + 48, 60, 18, pane, -1);
+        make_label(crops[i].label, bx, entry_info_y + 48, 60, 18, pane, c_crop_label_ids[i]);
         make_label(i == 0 ? "1.00" : "0", bx + 60, entry_info_y + 48, 50, 18, pane, crops[i].value_id);
         make_trackbar(pane, crops[i].slider_id, bx, entry_info_y + 68, 120,
                       crops[i].lo, crops[i].hi, crops[i].pos);
@@ -4140,8 +4293,8 @@ static void build_esv_pane(HWND pane) {
                      "Existing archives are merged so other saves and savestates are kept. "
                      "Select the files you want to convert; for SAV → ESV, you "
                      "can also select one existing ESV archive to merge into.",
-                     6, 28, 1108, 54, pane, -1);
-    make_label("SAVER folder", 6, 90, 100, 20, pane, -1);
+                     6, 28, 1108, 54, pane, IDC_E_DESC);
+    make_label("SAVER folder", 6, 90, 100, 20, pane, IDC_E_FOLDER_LBL);
     make_control(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP,
                  112, 88, 700, 26, pane, IDC_E_FOLDER);
     make_button("Choose SD Root…", 820, 86, 140, 28, pane, IDC_E_BROWSE);
@@ -4168,20 +4321,21 @@ static void build_converter_pane(HWND pane) {
     make_heading("Source", 6, y, 252, 22, pane); y += 28;
     make_button("Import Image…", 6, y, 252, 28, pane, IDC_I_IMPORT); y += 36;
     make_label("No image imported.", 6, y, 252, 20, pane, IDC_I_SOURCE); y += 30;
-    make_label("Output Size", 6, y, 252, 18, pane, -1); y += 22;
+    make_label("Output Size", 6, y, 252, 18, pane, IDC_I_L_SIZE); y += 22;
     HWND size_combo = make_combo(6, y, 180, pane, IDC_I_SIZE);
     combo_add(size_combo, "80x80");
     combo_add(size_combo, "120x80");
     SendMessageW(size_combo, CB_SETCURSEL, 0, 0);
     y += 36;
-    make_heading("Crop", 6, y, 252, 22, pane); y += 30;
+    make_heading_id("Crop", 6, y, 252, 22, pane, IDC_I_H_CROP); y += 30;
     struct { const char *label; int slider_id; int value_id; int lo; int hi; int pos; } crops[] = {
         {"Zoom", IDC_I_ZOOM, IDC_I_ZOOM_VAL, 100, 300, 100},
         {"Move X", IDC_I_MOVEX, IDC_I_MOVEX_VAL, 0, 200, 100},
         {"Move Y", IDC_I_MOVEY, IDC_I_MOVEY_VAL, 0, 200, 100},
     };
+    static const int i_crop_label_ids[3] = {IDC_I_CROP_L0, IDC_I_CROP_L1, IDC_I_CROP_L2};
     for (size_t i = 0; i < sizeof(crops) / sizeof(crops[0]); i++) {
-        make_label(crops[i].label, 6, y, 60, 18, pane, -1);
+        make_label(crops[i].label, 6, y, 60, 18, pane, i_crop_label_ids[i]);
         make_label(i == 0 ? "1.00" : "0", 66, y, 60, 18, pane, crops[i].value_id);
         make_trackbar(pane, crops[i].slider_id, 6, y + 20, 252,
                       crops[i].lo, crops[i].hi, crops[i].pos);
@@ -4204,7 +4358,7 @@ static HWND make_settings_edit(HWND pane, int id, int x, int y, int w, int passw
 static void build_settings_pane(HWND pane) {
     make_heading("Provider Credentials", 6, 2, 500, 22, pane);
     int y = 36;
-    make_label("Local pack folder", 6, y + 4, 256, 18, pane, -1);
+    make_label("Local pack folder", 6, y + 4, 256, 18, pane, IDC_SET_L0);
     make_settings_edit(pane, IDC_SET_LOCALPACK, 264, y, 486, 0);
     make_button("Browse", 762, y - 2, 120, 28, pane, IDC_SET_LOCALPACK_BROWSE);
     y += 36;
@@ -4212,39 +4366,39 @@ static void build_settings_pane(HWND pane) {
                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
                  264, y, 560, 22, pane, IDC_SET_LOCAL_PRIORITY);
     y += 36;
-    make_label("IGDB Client ID", 6, y + 4, 256, 18, pane, -1);
+    make_label("IGDB Client ID", 6, y + 4, 256, 18, pane, IDC_SET_L1);
     make_settings_edit(pane, IDC_SET_IGDB_ID, 264, y, 486, 0);
     y += 36;
-    make_label("IGDB Client Secret", 6, y + 4, 256, 18, pane, -1);
+    make_label("IGDB Client Secret", 6, y + 4, 256, 18, pane, IDC_SET_L2);
     make_settings_edit(pane, IDC_SET_IGDB_SECRET, 264, y, 366, 1);
     make_button("Show", 638, y - 2, 80, 28, pane, IDC_SET_SHOW_IGDB_SECRET);
     make_button("Test Credentials", 762, y - 2, 160, 28, pane, IDC_SET_TEST_IGDB);
     y += 36;
-    make_label("TheGamesDB API key", 6, y + 4, 256, 18, pane, -1);
+    make_label("TheGamesDB API key", 6, y + 4, 256, 18, pane, IDC_SET_L3);
     make_settings_edit(pane, IDC_SET_TGDB, 264, y, 366, 1);
     make_button("Show", 638, y - 2, 80, 28, pane, IDC_SET_SHOW_TGDB);
     make_button("Test Key", 762, y - 2, 160, 28, pane, IDC_SET_TEST_TGDB);
     y += 36;
-    make_label("ScreenScraper developer ID", 6, y + 4, 256, 18, pane, -1);
+    make_label("ScreenScraper developer ID", 6, y + 4, 256, 18, pane, IDC_SET_L4);
     make_settings_edit(pane, IDC_SET_SS_ID, 264, y, 486, 0);
     make_button("Test Credentials", 762, y - 2, 160, 28, pane, IDC_SET_TEST_SS);
     y += 36;
-    make_label("ScreenScraper developer password", 6, y + 4, 256, 18, pane, -1);
+    make_label("ScreenScraper developer password", 6, y + 4, 256, 18, pane, IDC_SET_L5);
     make_settings_edit(pane, IDC_SET_SS_PASS, 264, y, 366, 1);
     make_button("Show", 638, y - 2, 80, 28, pane, IDC_SET_SHOW_SS_PASS);
     y += 36;
-    make_label("ScreenScraper username (optional)", 6, y + 4, 256, 18, pane, -1);
+    make_label("ScreenScraper username (optional)", 6, y + 4, 256, 18, pane, IDC_SET_L6);
     make_settings_edit(pane, IDC_SET_SS_USER, 264, y, 486, 0);
     y += 36;
-    make_label("ScreenScraper password (optional)", 6, y + 4, 256, 18, pane, -1);
+    make_label("ScreenScraper password (optional)", 6, y + 4, 256, 18, pane, IDC_SET_L7);
     make_settings_edit(pane, IDC_SET_SS_USERPASS, 264, y, 366, 1);
     make_button("Show", 638, y - 2, 80, 28, pane, IDC_SET_SHOW_SS_PASS2);
     y += 42;
-    make_label_muted("Fallback order: Libretro → TheGamesDB → ScreenScraper → IGDB. IGDB uses your Twitch Client ID\n"
-                     "and Secret; the app handles access tokens. ScreenScraper requires developer credentials.\n"
-                     "Account username and password are optional, but must be entered together. Providers without\n"
+    make_label_muted("Fallback order: Libretro → TheGamesDB → ScreenScraper → IGDB. IGDB uses your Twitch Client ID "
+                     "and Secret; the app handles access tokens. ScreenScraper requires developer credentials. "
+                     "Account username and password are optional, but must be entered together. Providers without "
                      "valid credentials or a matching system are skipped.",
-                     264, y, 708, 64, pane, -1);
+                     264, y, 708, 64, pane, IDC_SET_HELP);
     y += 72;
     make_button("Get TheGamesDB API key", 264, y, 190, 30, pane, IDC_SET_LINK_TGDB);
     make_button("Get IGDB credentials", 462, y, 170, 30, pane, IDC_SET_LINK_IGDB);
@@ -4270,7 +4424,7 @@ static LRESULT CALLBACK pane_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
      * window; Win32 does not bubble them, so forward the ones the main
      * window proc handles. Without this every pane button is dead. */
     if (msg == WM_COMMAND || msg == WM_NOTIFY || msg == WM_HSCROLL ||
-        msg == WM_VSCROLL || msg == WM_DRAWITEM ||
+        msg == WM_VSCROLL || msg == WM_MOUSEWHEEL || msg == WM_DRAWITEM ||
         msg == WM_CTLCOLOREDIT || msg == WM_CTLCOLORLISTBOX ||
         msg == WM_CTLCOLORSTATIC || msg == WM_CTLCOLORBTN) {
         HWND parent = GetParent(hwnd);
@@ -5451,10 +5605,28 @@ static void listview_stretch_last_column(HWND list) {
     if (count < 1) return;
     RECT rc;
     GetClientRect(header, &rc);
+    int avail = rc.right - rc.left;
+    if (avail < 40) return;
+    int widths[8];
     int sum = 0;
-    for (int i = 0; i + 1 < count; i++) sum += ListView_GetColumnWidth(list, i);
-    int last = (rc.right - rc.left) - sum;
-    if (last >= 20) ListView_SetColumnWidth(list, count - 1, last);
+    for (int i = 0; i < count && i < 8; i++) {
+        widths[i] = ListView_GetColumnWidth(list, i);
+        sum += widths[i];
+    }
+    if (sum <= 0 || count > 8) return;
+    if (sum == avail) return;
+    /* Scale every column proportionally (like Python's _sync_tree_columns)
+     * so narrow panes shrink all columns instead of hiding the last. */
+    int used = 0;
+    for (int i = 0; i + 1 < count; i++) {
+        int w = widths[i] * avail / sum;
+        if (w < 24) w = 24;
+        ListView_SetColumnWidth(list, i, w);
+        used += w;
+    }
+    int last = avail - used;
+    if (last < 24) last = 24;
+    ListView_SetColumnWidth(list, count - 1, last);
 }
 
 /* Selected LVITEM lParam values (ascending). Caller frees. */
@@ -5530,6 +5702,283 @@ static LRESULT CALLBACK tabs_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARA
     return result;
 }
 
+
+/* ------------------------------------------------------------------ */
+/* Responsive pane layout: repositions flexible/right-hand columns     */
+/* for the current pane size so the window works down to the Python   */
+/* minimum size (960x620 on a 1024x768 screen). Left scrollable       */
+/* columns are owned by the scroll handlers and left alone.           */
+/* ------------------------------------------------------------------ */
+
+static void layout_place(HWND pane, int id, int x, int y, int w, int h) {
+    HWND ctl = GetDlgItem(pane, id);
+    if (ctl) {
+        SetWindowPos(ctl, NULL, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+static int clamp_int(int v, int lo, int hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static void layout_panes(void) {
+    if (!g_app.panes[0]) return;
+    int pw = g_app.pane_w;
+    int ph = g_app.pane_h;
+    if (pw <= 0 || ph <= 0) return;
+
+    /* GBA Pack: fixed left (scrollable) and center columns; the right
+     * Build Progress column absorbs the width change. */
+    {
+        HWND pane = g_app.panes[0];
+        int cx = 274;
+        int right_w = clamp_int(pw - 656, 240, 460);
+        int rx = pw - 28 - right_w;
+        int cw = rx - 18 - cx;
+        if (cw < 200) cw = 200;
+        {
+            int shortv = ph < 560;
+            int preview_h = ph < 430 ? 100 : (shortv ? 170 : 210);
+            int info_y = preview_h + 38;
+            int crop_y = info_y + 68;
+            int row0 = crop_y + 28;
+            int pitch = ph < 430 ? 34 : (shortv ? 44 : 58);
+            static const int b_slider_ids[3] = {IDC_B_ZOOM, IDC_B_MOVEX, IDC_B_MOVEY};
+            static const int b_value_ids[3] = {IDC_B_ZOOM_VAL, IDC_B_MOVEX_VAL, IDC_B_MOVEY_VAL};
+            static const int b_label_ids[3] = {IDC_B_CROP_L0, IDC_B_CROP_L1, IDC_B_CROP_L2};
+            layout_place(pane, IDC_B_PREVIEW, cx, 30, cw, preview_h);
+            layout_place(pane, IDC_B_PREVIEW_INFO, cx, info_y, cw, 36);
+            layout_place(pane, IDC_B_LOADBAR, cx, info_y + 40, 180, 16);
+            layout_place(pane, IDC_B_H_CROP, cx, crop_y, cw, 22);
+            for (int i = 0; i < 3; i++) {
+                layout_place(pane, b_label_ids[i], cx, row0 + i * pitch, 120, 18);
+                layout_place(pane, b_value_ids[i], cx + cw - 100, row0 + i * pitch, 100, 18);
+                layout_place(pane, b_slider_ids[i], cx, row0 + i * pitch + 20, cw, 24);
+            }
+            layout_place(pane, IDC_B_REFRESH_PREVIEW, cx, row0 + 3 * pitch + 4, cw, 32);
+        }
+        layout_place(pane, IDC_B_PROGRESSBAR, rx, 34, right_w, 18);
+        layout_place(pane, IDC_B_STATUSLBL, rx, 62, right_w, 44);
+        layout_place(pane, IDC_B_OUTPUTLBL, rx, 114, right_w, 64);
+    }
+
+    /* Search: fixed left (scrollable); results column anchored right,
+     * center preview/crop take the remaining width. */
+    {
+        HWND pane = g_app.panes[1];
+        int cx = 284;
+        int res_w = clamp_int(pw - 738, 220, 382);
+        int rx = pw - 10 - res_w;
+        int cw = rx - 24 - cx;
+        if (cw < 200) cw = 200;
+        /* Empty preview fills the column (like the Python label before an
+         * image loads); with artwork loaded it shrinks to the image size
+         * so the info/crop controls below become reachable. */
+        int preview_h = g_search_bitmap ? (ph < 430 ? 200 : 244) : ph - 34;
+        if (preview_h < 200) preview_h = 200;
+        int info_y = 38 + preview_h;
+        layout_place(pane, IDC_S_H_RESULTS, rx, 2, res_w, 22);
+        layout_place(pane, IDC_S_RESULTS, rx, 30, res_w, ph - 34);
+        layout_place(pane, IDC_S_PREVIEW, cx, 30, cw, preview_h);
+        layout_place(pane, IDC_S_PREVIEW_INFO, cx, info_y, cw, 20);
+        layout_place(pane, IDC_S_LOADBAR, cx, info_y + 24, 240, 16);
+        layout_place(pane, IDC_S_H_CROP, cx, info_y + 52, cw, 22);
+        int spacing = cw / 3;
+        static const int s_slider_ids[3] = {IDC_S_ZOOM, IDC_S_MOVEX, IDC_S_MOVEY};
+        static const int s_value_ids[3] = {IDC_S_ZOOM_VAL, IDC_S_MOVEX_VAL, IDC_S_MOVEY_VAL};
+        static const int s_label_ids[3] = {IDC_S_CROP_L0, IDC_S_CROP_L1, IDC_S_CROP_L2};
+        for (int i = 0; i < 3; i++) {
+            int bx = cx + i * spacing;
+            int val_x = bx + (spacing >= 140 ? 90 : 62);
+            layout_place(pane, s_label_ids[i], bx, info_y + 80, 70, 18);
+            layout_place(pane, s_value_ids[i], val_x, info_y + 80, 50, 18);
+            layout_place(pane, s_slider_ids[i], bx, info_y + 100, spacing - 12, 24);
+        }
+    }
+
+    /* Custom Pack: entries list flexes with width; middle action
+     * column and right preview column scale/shift with it. */
+    {
+        HWND pane = g_app.panes[2];
+        int list_w, mx, mw, rx, rw;
+        if (pw >= 1120) {
+            list_w = 470 + (pw - 1120);
+            mx = 6 + list_w + 24;
+            mw = 190;
+            rx = mx + mw + 24;
+            rw = 390;
+        } else {
+            double s = (double)(pw - 12) / 1114.0;
+            if (s < 0.55) s = 0.55;
+            list_w = (int)(470 * s);
+            mx = 6 + list_w + 24;
+            mw = (int)(190 * s);
+            if (mw < 130) mw = 130;
+            rx = mx + mw + 24;
+            rw = pw - rx - 16;
+            if (rw < 220) rw = 220;
+        }
+        layout_place(pane, IDC_C_DESC, 6, 30, pw - 20, 36);
+        layout_place(pane, IDC_C_LIST, 6, 72, list_w, ph - 72 - 58);
+        g_app.cust_scroll_dx = mx - 500;
+        g_app.cust_scroll_dw = mw - 190;
+        layout_place(pane, IDC_C_MIDSCROLL, mx + mw + 6, 72, 14, ph - 72 - 58);
+        cust_scroll_apply();
+        int entry_preview_h = g_custom_bitmap ? (ph < 430 ? 180 : 244) : ph - 158;
+        if (entry_preview_h < 200) entry_preview_h = 200;
+        int entry_info_y = 108 + entry_preview_h;
+        layout_place(pane, IDC_C_H_PREVIEW, rx, 72, rw, 22);
+        layout_place(pane, IDC_C_PREVIEW, rx, 100, rw, entry_preview_h);
+        layout_place(pane, IDC_C_PREVIEW_INFO, rx, entry_info_y, rw, 36);
+        static const int c_slider_ids[3] = {IDC_C_ZOOM, IDC_C_MOVEX, IDC_C_MOVEY};
+        static const int c_value_ids[3] = {IDC_C_ZOOM_VAL, IDC_C_MOVEX_VAL, IDC_C_MOVEY_VAL};
+        static const int c_label_ids[3] = {IDC_C_CROP_L0, IDC_C_CROP_L1, IDC_C_CROP_L2};
+        int spacing = rw / 3;
+        for (int i = 0; i < 3; i++) {
+            int bx = rx + i * spacing;
+            int val_x = bx + 60;
+            if (val_x + 50 > bx + spacing) val_x = bx + spacing - 50;
+            layout_place(pane, c_label_ids[i], bx, entry_info_y + 48, 60, 18);
+            layout_place(pane, c_value_ids[i], val_x, entry_info_y + 48, 50, 18);
+            layout_place(pane, c_slider_ids[i], bx, entry_info_y + 68, spacing - 12, 24);
+        }
+        layout_place(pane, IDC_C_BUILD, 6, ph - 46, 130, 32);
+        layout_place(pane, IDC_C_SYSTEM_FILTER, 172, ph - 46, 200, 24);
+    }
+
+    /* Exceptions: full-width list and button. */
+    {
+        HWND pane = g_app.panes[3];
+        layout_place(pane, IDC_X_LIST, 6, 34, pw - 12, ph - 34 - 48);
+        layout_place(pane, IDC_X_REMOVE, 6, ph - 42, pw - 12, 32);
+    }
+
+    /* ESV: description/folder row/list stretch; buttons anchored right. */
+    {
+        HWND pane = g_app.panes[4];
+        int narrow = pw < 1000;
+        int desc_h = narrow ? 70 : 54;
+        int row_y = narrow ? 102 : 90;
+        int list_y = row_y + 32;
+        layout_place(pane, IDC_E_DESC, 6, 28, pw - 12, desc_h);
+        int edit_w = pw - 112 - 308;
+        if (edit_w < 220) edit_w = 220;
+        layout_place(pane, IDC_E_FOLDER_LBL, 6, row_y + 2, 100, 20);
+        layout_place(pane, IDC_E_FOLDER, 112, row_y, edit_w, 26);
+        layout_place(pane, IDC_E_BROWSE, pw - 12 - 288, row_y - 2, 140, 28);
+        layout_place(pane, IDC_E_REFRESH, pw - 12 - 140, row_y - 2, 140, 28);
+        layout_place(pane, IDC_E_LIST, 6, list_y, pw - 12, ph - list_y - 52);
+        layout_place(pane, IDC_E_TO_SAV, 6, ph - 44, 170, 32);
+        layout_place(pane, IDC_E_TO_ESV, 184, ph - 44, 170, 32);
+        layout_place(pane, IDC_E_STATUS, 366, ph - 38, pw - 366 - 12, 20);
+    }
+
+    /* Converter: preview fills the remaining width/height; the left
+     * column compresses vertically at short pane heights. */
+    {
+        HWND pane = g_app.panes[5];
+        int prev_h = ph - 98 - 14;
+        if (prev_h < 160) prev_h = 160;
+        layout_place(pane, IDC_I_PREVIEW, 274, 98, pw - 274 - 12, prev_h);
+        int shortv = ph < 500;
+        int import_y = 100;
+        int src_y = shortv ? 132 : 136;
+        int size_label_y = shortv ? 156 : 166;
+        int combo_y = shortv ? 176 : 188;
+        int crop_h_y = ph < 430 ? 206 : (shortv ? 212 : 224);
+        int row0 = ph < 430 ? 232 : (shortv ? 242 : 254);
+        int pitch = ph < 430 ? 34 : (shortv ? 40 : 52);
+        static const int i_slider_ids[3] = {IDC_I_ZOOM, IDC_I_MOVEX, IDC_I_MOVEY};
+        static const int i_value_ids[3] = {IDC_I_ZOOM_VAL, IDC_I_MOVEX_VAL, IDC_I_MOVEY_VAL};
+        static const int i_label_ids[3] = {IDC_I_CROP_L0, IDC_I_CROP_L1, IDC_I_CROP_L2};
+        layout_place(pane, IDC_I_IMPORT, 6, import_y, 252, 28);
+        layout_place(pane, IDC_I_SOURCE, 6, src_y, 252, 20);
+        layout_place(pane, IDC_I_L_SIZE, 6, size_label_y, 252, 18);
+        layout_place(pane, IDC_I_SIZE, 6, combo_y, 180, 24);
+        layout_place(pane, IDC_I_H_CROP, 6, crop_h_y, 252, 22);
+        for (int i = 0; i < 3; i++) {
+            layout_place(pane, i_label_ids[i], 6, row0 + i * pitch, 60, 18);
+            layout_place(pane, i_value_ids[i], 66, row0 + i * pitch, 60, 18);
+            layout_place(pane, i_slider_ids[i], 6, row0 + i * pitch + 18, 252, 24);
+        }
+        layout_place(pane, IDC_I_RESET, 6, row0 + 3 * pitch + (ph < 430 ? 6 : 0), 122, 32);
+        layout_place(pane, IDC_I_EXPORT, 136, row0 + 3 * pitch + (ph < 430 ? 6 : 0), 122, 32);
+    }
+
+    /* Settings: entry column fixed; editors/buttons shrink at the
+     * right edge when the pane is narrower than the design width. */
+    {
+        HWND pane = g_app.panes[6];
+        int pitch = ph < 400 ? 24 : (ph < 440 ? 27 : (ph < 560 ? 32 : 36));
+        int row_y0 = 36;
+        int full_w = clamp_int(pw - 264 - 180, 280, 486);
+        int pass_w = full_w - 120;
+        int show_x = 264 + pass_w + 8;
+        int test_x = pw - 172;
+        if (test_x > 762) test_x = 762;
+        if (test_x < show_x + 88) test_x = show_x + 88;
+        static const int full_ids[4] = {IDC_SET_LOCALPACK, IDC_SET_IGDB_ID,
+                                         IDC_SET_SS_ID, IDC_SET_SS_USER};
+        static const int full_rows[4] = {0, 2, 5, 7};
+        for (int i = 0; i < 4; i++)
+            layout_place(pane, full_ids[i], 264, row_y0 + full_rows[i] * pitch, full_w, 26);
+        {
+            static const int pass_ids[4] = {IDC_SET_IGDB_SECRET, IDC_SET_TGDB,
+                                             IDC_SET_SS_PASS, IDC_SET_SS_USERPASS};
+            static const int pass_rows[4] = {3, 4, 6, 8};
+            static const int show_ids[4] = {IDC_SET_SHOW_IGDB_SECRET, IDC_SET_SHOW_TGDB,
+                                             IDC_SET_SHOW_SS_PASS, IDC_SET_SHOW_SS_PASS2};
+            static const int test_ids[3] = {IDC_SET_TEST_IGDB, IDC_SET_TEST_TGDB, IDC_SET_TEST_SS};
+            static const int test_rows[3] = {3, 4, 5};
+            for (int i = 0; i < 4; i++) {
+                int ry = row_y0 + pass_rows[i] * pitch;
+                layout_place(pane, pass_ids[i], 264, ry, pass_w, 26);
+                layout_place(pane, show_ids[i], show_x, ry - 2, 80, 28);
+            }
+            for (int i = 0; i < 3; i++)
+                layout_place(pane, test_ids[i], test_x, row_y0 + test_rows[i] * pitch - 2, 160, 28);
+        }
+        {
+            static const int set_label_ids[8] = {IDC_SET_L0, IDC_SET_L1, IDC_SET_L2, IDC_SET_L3,
+                                                 IDC_SET_L4, IDC_SET_L5, IDC_SET_L6, IDC_SET_L7};
+            static const int set_label_rows[8] = {0, 2, 3, 4, 5, 6, 7, 8};
+            for (int i = 0; i < 8; i++)
+                layout_place(pane, set_label_ids[i], 6, row_y0 + set_label_rows[i] * pitch + 4, 256, 18);
+        }
+        layout_place(pane, IDC_SET_LOCAL_PRIORITY, 264, row_y0 + pitch, 560, 22);
+        layout_place(pane, IDC_SET_LOCALPACK_BROWSE, 762 < pw - 132 ? 762 : pw - 132, row_y0 - 2, 120, 28);
+        int help_y = row_y0 + 8 * pitch + 42;
+        int help_w = pw - 288;
+        if (help_w > 708) help_w = 708;
+        if (help_w < 280) help_w = 280;
+        layout_place(pane, IDC_SET_HELP, 264, help_y, help_w, pitch < 36 ? 72 : 64);
+        {
+            int start_x = pw < 1040 ? 6 : 264;
+            int avail = pw - start_x - 40;
+            int widths[4] = {190, 170, 200, 140};
+            int total = 190 + 170 + 200 + 140 + 24;
+            if (avail < total) {
+                for (int i = 0; i < 4; i++) {
+                    widths[i] = widths[i] * avail / total;
+                    if (widths[i] < 80) widths[i] = 80;
+                }
+            }
+            static const int btn_ids[4] = {IDC_SET_LINK_TGDB, IDC_SET_LINK_IGDB,
+                                           IDC_SET_LINK_SS, IDC_SET_SAVE};
+            int bx = start_x;
+            int btn_y = help_y + 72;
+            for (int i = 0; i < 4; i++) {
+                layout_place(pane, btn_ids[i], bx, btn_y, widths[i], 30);
+                bx += widths[i] + 8;
+            }
+            if (g_app.settings_saved_label) {
+                SetWindowPos(g_app.settings_saved_label, NULL, bx, btn_y + 4, 30, 22,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+    }
+}
+
 static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE: {
@@ -5554,14 +6003,14 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 char version_text[64];
                 snprintf(version_text, sizeof(version_text),
                          "DS Style Card Companion v%s", APP_VERSION_STR);
-                int ver_x = client_w - 18 - 340;
+                int ver_x = client_w - 18 - 260;
                 g_app.hdr_version = make_control(L"STATIC", L"",
                                                  WS_CHILD | WS_VISIBLE | SS_RIGHT,
-                                                 ver_x, 18, 340, 20, hwnd, -1);
+                                                 ver_x, 18, 260, 20, hwnd, -1);
                 set_text(g_app.hdr_version, version_text);
                 g_app.hdr_version2 = make_control(L"STATIC", L"",
                                                   WS_CHILD | WS_VISIBLE | SS_RIGHT,
-                                                  ver_x, 42, 340, 20, hwnd, -1);
+                                                  ver_x, 42, 260, 20, hwnd, -1);
                 set_text(g_app.hdr_version2, "for DS Style Merkin's Mix");
             }
             /* Tabs */
@@ -5599,6 +6048,7 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (pane_h < 200) pane_h = 200;
             g_app.pane_y = pane_y;
             g_app.pane_h = pane_h;
+            g_app.pane_w = pane_w;
             for (int i = 0; i < 7; i++) {
                 g_app.panes[i] = CreateWindowExW(0, L"DssccPane", L"",
                                                  WS_CHILD, pane_x, pane_y, pane_w, pane_h,
@@ -5612,8 +6062,10 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             build_converter_pane(g_app.panes[5]);
             build_settings_pane(g_app.panes[6]);
             /* Footer status + progress. */
-            g_app.status = make_label("Ready.", 18, client_h - 36, client_w - 258, 20,
-                                      hwnd, IDC_STATUS);
+            g_app.status = make_control(L"STATIC", L"Ready.",
+                                        WS_CHILD | WS_VISIBLE | SS_LEFTNOWORDWRAP,
+                                        18, client_h - 36, client_w - 258, 20,
+                                        hwnd, IDC_STATUS);
             g_app.progress = make_control(L"msctls_progress32", L"",
                                           WS_CHILD | WS_VISIBLE | PBS_SMOOTH,
                                           client_w - 238, client_h - 40, 220, 18,
@@ -5646,12 +6098,13 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             sync_region_ui();
             scroll_apply();
             gba_scroll_apply();
+            layout_panes();
             return 0;
         }
         case WM_GETMINMAXINFO: {
             LPMINMAXINFO mmi = (LPMINMAXINFO)lp;
-            mmi->ptMinTrackSize.x = 1040;
-            mmi->ptMinTrackSize.y = 620;
+            mmi->ptMinTrackSize.x = g_app.min_w > 0 ? g_app.min_w : 1040;
+            mmi->ptMinTrackSize.y = g_app.min_h > 0 ? g_app.min_h : 620;
             return 0;
         }
         case WM_SIZE: {
@@ -5684,11 +6137,19 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     scroll_apply();
                 }
                 if (g_app.gba_scroll_bar) {
-                    SetWindowPos(g_app.gba_scroll_bar, NULL, 262, 2, 14, new_pane_h - 4,
+                    SetWindowPos(g_app.gba_scroll_bar, NULL, 254, 2, 14, new_pane_h - 4,
                                  SWP_NOZORDER);
                     g_app.pane_h = new_pane_h;
                     gba_scroll_apply();
                 }
+                g_app.pane_w = w - 60;
+                if (g_app.hdr_version)
+                    SetWindowPos(g_app.hdr_version, NULL, w - 18 - 260, 18, 260, 20,
+                                 SWP_NOZORDER);
+                if (g_app.hdr_version2)
+                    SetWindowPos(g_app.hdr_version2, NULL, w - 18 - 260, 42, 260, 20,
+                                 SWP_NOZORDER);
+                layout_panes();
                 listview_stretch_last_column(GetDlgItem(g_app.panes[2], IDC_C_LIST));
                 listview_stretch_last_column(GetDlgItem(g_app.panes[3], IDC_X_LIST));
                 listview_stretch_last_column(GetDlgItem(g_app.panes[4], IDC_E_LIST));
@@ -5857,6 +6318,24 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (g_app.gba_scroll_offset < 0) g_app.gba_scroll_offset = 0;
                 if (g_app.gba_scroll_offset > max_off) g_app.gba_scroll_offset = max_off;
                 gba_scroll_apply();
+            } else if ((HWND)lp == g_app.cust_scroll_bar) {
+                int code = LOWORD(wp);
+                int pos = HIWORD(wp);
+                int vh = g_app.pane_h - 130;
+                if (vh < 60) vh = 60;
+                int max_off = g_app.cust_scroll_max - (g_app.pane_h - 58);
+                if (max_off < 0) max_off = 0;
+                switch (code) {
+                    case SB_LINEUP: g_app.cust_scroll_offset -= 24; break;
+                    case SB_LINEDOWN: g_app.cust_scroll_offset += 24; break;
+                    case SB_PAGEUP: g_app.cust_scroll_offset -= vh / 2; break;
+                    case SB_PAGEDOWN: g_app.cust_scroll_offset += vh / 2; break;
+                    case SB_THUMBTRACK: g_app.cust_scroll_offset = pos; break;
+                    default: break;
+                }
+                if (g_app.cust_scroll_offset < 0) g_app.cust_scroll_offset = 0;
+                if (g_app.cust_scroll_offset > max_off) g_app.cust_scroll_offset = max_off;
+                cust_scroll_apply();
             }
             return 0;
         }
@@ -5877,6 +6356,16 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     int delta = GET_WHEEL_DELTA_WPARAM(wp);
                     g_app.gba_scroll_offset -= (delta / 120) * 48;
                     gba_scroll_apply();
+                    return 0;
+                }
+            } else if (g_app.cur_tab == 2 && g_app.cust_scroll_bar &&
+                       IsWindowVisible(g_app.cust_scroll_bar)) {
+                int mx = 500 + g_app.cust_scroll_dx;
+                int mw = 190 + g_app.cust_scroll_dw;
+                if (pt.x >= 30 + mx - 6 && pt.x <= 30 + mx + mw + 20) {
+                    int delta = GET_WHEEL_DELTA_WPARAM(wp);
+                    g_app.cust_scroll_offset -= (delta / 120) * 48;
+                    cust_scroll_apply();
                     return 0;
                 }
             }
@@ -6112,17 +6601,26 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case IDC_B_REGION_USA:
                 case IDC_B_REGION_EU:
                 case IDC_B_REGION_JP:
-                case IDC_B_REGION_OTHER: {
+                case IDC_B_REGION_OTHER:
+                case IDC_S_REGION_USA:
+                case IDC_S_REGION_EU:
+                case IDC_S_REGION_JP:
+                case IDC_S_REGION_OTHER: {
                     if (code == BN_CLICKED) {
+                        int from_search = id >= IDC_S_REGION_USA && id <= IDC_S_REGION_OTHER;
                         static const int check_ids[4] = {IDC_B_REGION_USA, IDC_B_REGION_EU,
                                                          IDC_B_REGION_JP, IDC_B_REGION_OTHER};
+                        static const int check_ids_s[4] = {IDC_S_REGION_USA, IDC_S_REGION_EU,
+                                                           IDC_S_REGION_JP, IDC_S_REGION_OTHER};
+                        int pane_idx = from_search ? 1 : 0;
+                        const int *ids = from_search ? check_ids_s : check_ids;
                         for (int i = 0; i < 4; i++) {
-                            HWND check = GetDlgItem(g_app.panes[0], check_ids[i]);
+                            HWND check = GetDlgItem(g_app.panes[pane_idx], ids[i]);
                             g_app.region_enabled[i] =
                                 check && SendMessageW(check, BM_GETCHECK, 0, 0) == BST_CHECKED;
                         }
                         sync_region_ui();
-                        start_build_preview();
+                        if (!from_search) start_build_preview();
                     }
                     return 0;
                 }
@@ -7032,10 +7530,29 @@ static int gui_main(HINSTANCE instance, HINSTANCE prev, LPSTR cmd, int show) {
     wc.hIconSm = wc.hIcon;
     if (!RegisterClassExW(&wc)) return 1;
 
-    g_app.main = CreateWindowExW(0, L"DssccMainWindow", L"DS Style Card Companion",
-                                 WS_OVERLAPPEDWINDOW | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
-                                 CW_USEDEFAULT, CW_USEDEFAULT, 1180, 830,
-                                 NULL, NULL, instance, NULL);
+    {
+        RECT work = {0, 0, 1280, 720};
+        if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, sizeof(work))) {
+            work.right = GetSystemMetrics(SM_CXSCREEN);
+            work.bottom = GetSystemMetrics(SM_CYSCREEN);
+        }
+        int sw = work.right - work.left;
+        int sh = work.bottom - work.top;
+        int want_w = sw - 80 > 960 ? sw - 80 : 960;
+        int want_h = sh - 80 > 620 ? sh - 80 : 620;
+        int init_w = 1180 < want_w ? 1180 : want_w;
+        if (init_w > sw) init_w = sw;
+        int init_h = 830 < want_h ? 830 : want_h;
+        if (init_h > sh) init_h = sh;
+        g_app.min_w = 1040 < init_w ? 1040 : init_w;
+        g_app.min_h = 620 < init_h ? 620 : init_h;
+        int win_x = work.left + (sw - init_w) / 2;
+        int win_y = work.top + (sh - init_h) / 2;
+        g_app.main = CreateWindowExW(0, L"DssccMainWindow", L"DS Style Card Companion",
+                                     WS_OVERLAPPEDWINDOW | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+                                     win_x, win_y, init_w, init_h,
+                                     NULL, NULL, instance, NULL);
+    }
     if (!g_app.main) return 1;
     ShowWindow(g_app.main, show);
     /* Dark title bar, mirroring the Python app's DWM immersive dark mode. */
