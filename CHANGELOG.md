@@ -6,6 +6,7 @@
 - Centred narrower artwork such as square album covers in 120x80 title art (IMGS) with transparent margins instead of cropping it.
 - Fixed the Image Converter preview showing a dark border around imported images by sizing the preview image and label identically, like the GBA Pack preview.
 - Made settings-save failures report a plain warning instead of failing silently, and hardened media scans/previews against corrupt or oversized images.
+- Excluded known game-file extensions (including .md and .raw ROM dumps) from the Other Media scan so game files stay with the GBA Pack and Custom Pack scans, and sped up media matching on large local packs.
 
 ## v2.0.10 - Artwork matching correctness and scraping performance
 

@@ -199,11 +199,20 @@ class MediaMetadataTests(unittest.TestCase):
         dssmm = {
             ".wav", ".mod", ".mid", ".nsf", ".vgm", ".vga", ".vgl", ".k3m",
             ".sb", ".bgf", ".mda", ".cwz", ".jpg", ".jpeg", ".bmp", ".pcx",
-            ".lz", ".raw", ".ap", ".txt", ".md", ".markdown",
+            ".lz", ".ap", ".txt", ".markdown",
         }
         requested = {".mp3", ".mp4", ".avi", ".agv", ".gbv"}
         self.assertTrue(dssmm <= mm.MEDIA_EXTENSIONS)
         self.assertTrue(requested <= mm.MEDIA_EXTENSIONS)
+        # Game types take priority: dual-use .md (Mega Drive ROMs) and .raw
+        # (raw ROM dumps) are game files here, never media.
+        self.assertNotIn(".md", mm.MEDIA_EXTENSIONS)
+        self.assertNotIn(".raw", mm.MEDIA_EXTENSIONS)
+        self.assertIn(".md", APP_MODULE.GAME_FILE_EXTENSIONS)
+        self.assertIn(".raw", APP_MODULE.GAME_FILE_EXTENSIONS)
+        for ext in (".smc", ".sfc", ".iso", ".cue", ".nds", ".z64", ".gb", ".gba", ".rom", ".bin", ".c8"):
+            self.assertIn(ext, APP_MODULE.GAME_FILE_EXTENSIONS)
+        self.assertEqual(mm.MEDIA_EXTENSIONS & APP_MODULE.GAME_FILE_EXTENSIONS, set())
 
     def test_match_candidates_order_and_dedupe(self):
         meta = mm.MediaMetadata(title="Song", artist="Artist", album="Album")
@@ -230,11 +239,16 @@ class MediaScanTests(unittest.TestCase):
             (root / "Music" / "keep.mp3").touch()
             (root / "Music" / "clip.AVI").touch()
             (root / "Music" / "notes.txt").touch()
+            (root / "Music" / "notes.markdown").touch()
             (root / "Music" / "game.gba").touch()
+            # Known game types (incl. dual-use .md/.raw) stay with the
+            # GBA Pack/Custom Pack scans and are blocked from Media.
+            for game_name in ("sonic.md", "dump.raw", "disc.iso", "rom.smc", "chip.c8", "homebrew.rom"):
+                (root / "Music" / game_name).touch()
             (root / "IMGS").mkdir()
             (root / "IMGS" / "art.mp3").touch()
             found = {p.name for p in app.iter_media_files_on_sd(root)}
-            self.assertEqual(found, {"keep.mp3", "clip.AVI", "notes.txt"})
+            self.assertEqual(found, {"keep.mp3", "clip.AVI", "notes.txt", "notes.markdown"})
             # A root that IS the SYSTEM folder scans nothing.
             self.assertEqual(list(app.iter_media_files_on_sd(root / "SYSTEM")), [])
 
@@ -474,10 +488,13 @@ class MediaHardeningTests(unittest.TestCase):
             (root / "other.mp3").write_bytes(b"junk")
             original = app.media_art_for_path
 
-            def flaky(path, local_index=None, local_pack_path=None):
+            def flaky(path, local_index=None, local_pack_path=None, **kwargs):
                 if Path(path).name == "broken.mp3":
                     raise RuntimeError("simulated read failure")
-                return original(path, local_index=local_index, local_pack_path=local_pack_path)
+                return original(
+                    path, local_index=local_index,
+                    local_pack_path=local_pack_path, **kwargs,
+                )
 
             app.media_art_for_path = flaky
             result = app._media_scan_worker(base / "SD", "80x80", None)
@@ -794,6 +811,32 @@ class MediaFrameAndGeneratedTests(unittest.TestCase):
             "Skipped 2 duplicate files that share an artwork name with a file already listed (for example song.mp3 and song.flac).",
             lines,
         )
+
+
+    def test_token_index_fuzzy_match_without_full_pack_scan(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            pack = base / "pack"
+            pack.mkdir()
+            (pack / "Tetris Edition.png").touch()
+            for i in range(300):
+                (pack / f"Filer Game {i}.png").touch()
+            app = media_app(base)
+            index = app._media_local_index(pack)
+            token_index = app._media_local_token_index(index, pack)
+            with patch.object(
+                APP_MODULE, "find_best_art", side_effect=AssertionError("full pack scan used")
+            ):
+                found = app._media_find_local_art(
+                    ["Tetris"], index, token_index=token_index, pack_path=pack
+                )
+                self.assertIsNotNone(found)
+                self.assertEqual(found.name, "Tetris Edition.png")
+                self.assertIsNone(
+                    app._media_find_local_art(
+                        ["README"], index, token_index=token_index, pack_path=pack
+                    )
+                )
 
 
 class MediaTabAndSettingsTests(unittest.TestCase):

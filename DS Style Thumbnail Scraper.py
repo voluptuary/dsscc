@@ -82,8 +82,10 @@ from ezflash_gba_thumbs import (
     output_path_for_code,
     precompute_name_index,
     region_tokens,
+    regions_conflict,
     title_match_score,
     title_filename,
+    title_search_compatible,
     tokens_for_match,
     write_ezflash_bmp,
 )
@@ -158,6 +160,26 @@ SYSTEM_BY_EXTENSION = {
     extension: system
     for system, details in LIBRETRO_SYSTEMS.items()
     for extension in details["extensions"]
+}
+# Known game-file extensions. Game types take priority over media types:
+# the Other Media scan excludes these explicitly, on top of its media
+# allowlist, so a game file is never claimed as media and stays with the
+# GBA Pack / Custom Pack scans. Beyond this app's own systems
+# (SYSTEM_BY_EXTENSION) and the guide's .c8, this covers the other common
+# ROM/disc extensions found on SD cards. Dual-use extensions are treated
+# as games here, notably .md (Mega Drive/Genesis ROMs, not markdown), .raw
+# (raw ROM dumps, not only DSSMM GBA images) and .m3u (disc playlists).
+GAME_FILE_EXTENSIONS = set(SYSTEM_BY_EXTENSION) | {
+    ".c8", ".md", ".raw",
+    ".sgb", ".fds", ".unf", ".unif",
+    ".smc", ".sfc", ".swc", ".fig",
+    ".smd", ".gen", ".68k",
+    ".a52", ".a78",
+    ".z64", ".v64", ".n64",
+    ".nds", ".3ds", ".cia", ".dsi",
+    ".wad", ".wbfs",
+    ".iso", ".cue", ".chd", ".ccd", ".img", ".pbp", ".m3u",
+    ".adf", ".dsk", ".tap", ".tzx", ".xex", ".atr",
 }
 SCAN_EXCLUDED_FOLDERS = {
     "$recycle.bin",
@@ -7457,6 +7479,8 @@ class ThumbnailScraperApp(tk.Tk):
                     if filename.startswith("."):
                         continue
                     path = current_path / filename
+                    if path.suffix.casefold() in GAME_FILE_EXTENSIONS:
+                        continue
                     if not is_media_path(path):
                         continue
                     found_count += 1
@@ -7481,19 +7505,91 @@ class ThumbnailScraperApp(tk.Tk):
         primary, europe = iter_art_files(Path(pack_path))
         return build_art_index(primary + europe)
 
-    def _media_find_local_art(self, candidates: list[str], local_index) -> Path | None:
+    def _media_local_token_index(self, local_index, pack_path: Path):
+        """Token -> art files, built once per scan (mirrors Providers).
+
+        Fuzzy matching must never scan the whole pack per media file: on a
+        3,000-file pack find_best_art() costs ~230ms per candidate, which
+        makes scans of folders with many unmatched files (e.g. documents)
+        take minutes. Token buckets restrict fuzzy scoring to the rare
+        shared-token subset, as search_local_pack_many() does.
+        """
+        token_index: dict[str, list] = {}
+        seen_paths: set[str] = set()
+        for arts in local_index.values():
+            for art in arts:
+                path_key = str(art.path).casefold()
+                if path_key in seen_paths:
+                    continue
+                seen_paths.add(path_key)
+                tokens = set(content_tokens(art.title))
+                try:
+                    parent_parts = art.path.relative_to(pack_path).parts[:-1]
+                except ValueError:
+                    parent_parts = art.path.parts[:-1]
+                for part in parent_parts:
+                    tokens.update(content_tokens(part))
+                for token in tokens:
+                    token_index.setdefault(token, []).append(art)
+        return token_index
+
+    def _media_find_local_art(
+        self, candidates: list[str], local_index, token_index=None, pack_path: Path | None = None,
+    ) -> Path | None:
         """Exact local-pack match first (any candidate), then fuzzy for the
-        filename stem / title candidates (the first two), as elsewhere."""
+        filename stem / title candidates (the first two), as elsewhere.
+        With a token index, fuzzy scoring only touches the rarest shared
+        token bucket instead of the whole pack."""
         if not local_index:
             return None
         for candidate in candidates:
-            group = local_index.get(exact_index_key(candidate))
-            if group:
-                return group[0].path
+            for query in dict.fromkeys((candidate, clean_title(candidate))):
+                if not query or not query.strip():
+                    continue
+                group = local_index.get(exact_index_key(query))
+                if group:
+                    return group[0].path
         for candidate in candidates[:2]:
-            art = find_best_art(candidate, local_index)
-            if art:
-                return art.path
+            query = clean_title(candidate).strip() or candidate
+            if token_index is None:
+                art = find_best_art(candidate, local_index)
+                if art:
+                    return art.path
+                continue
+            query_tokens = content_tokens(query)
+            if not query_tokens:
+                continue
+            buckets = [token_index.get(token, []) for token in query_tokens]
+            rarest_bucket = min(buckets, key=len, default=[])
+            best_art = None
+            best_score = 0.0
+            for art in rarest_bucket:
+                art_tokens = set(content_tokens(art.title))
+                if pack_path is not None:
+                    try:
+                        parent_parts = art.path.relative_to(pack_path).parts[:-1]
+                    except ValueError:
+                        parent_parts = art.path.parts[:-1]
+                    for part in parent_parts:
+                        art_tokens.update(content_tokens(part))
+                if not query_tokens.issubset(art_tokens):
+                    continue
+                if not title_search_compatible(query, art.title):
+                    continue
+                if regions_conflict(query, art.title):
+                    continue
+                score = title_match_score(query, art.title)
+                if "(usa)" in art.path.name.casefold():
+                    score += 0.35
+                if art.is_europe:
+                    score -= 0.1
+                if "(alt)" in art.path.name.casefold():
+                    score -= 0.15
+                if score > best_score:
+                    best_score = score
+                    best_art = art
+            if best_art is not None and best_score >= 2.2:
+                return best_art.path
         return None
 
     def _cache_media_picture(self, media_path: Path, picture: bytes | None) -> Path | None:
@@ -7558,6 +7654,7 @@ class ThumbnailScraperApp(tk.Tk):
 
     def media_art_for_path(
         self, path: Path, local_index=None, local_pack_path: Path | None = None,
+        local_token_index=None,
     ) -> tuple[str, str, MediaMetadata]:
         """Resolve artwork for one media file.
 
@@ -7573,11 +7670,13 @@ class ThumbnailScraperApp(tk.Tk):
         if local_index is None and local_pack_path is not None:
             try:
                 local_index = self._media_local_index(Path(local_pack_path))
+                local_token_index = self._media_local_token_index(local_index, Path(local_pack_path))
             except (OSError, ValueError):
                 local_index = None
         if local_index:
             art_path = self._media_find_local_art(
-                media_match_candidates(path, metadata), local_index
+                media_match_candidates(path, metadata), local_index,
+                token_index=local_token_index, pack_path=local_pack_path,
             )
             if art_path is not None:
                 return str(art_path), "Local Pack", metadata
@@ -7681,13 +7780,17 @@ class ThumbnailScraperApp(tk.Tk):
 
     def _media_scan_worker(self, root: Path, size: str, pack_path: Path | None, progress_callback=None):
         local_index = None
+        local_token_index = None
         local_pack_error = ""
         if pack_path is not None:
             if progress_callback:
                 progress_callback("Preparing local pack index", None, None, str(pack_path))
             try:
                 local_index = self._media_local_index(pack_path)
+                local_token_index = self._media_local_token_index(local_index, pack_path)
             except Exception as exc:  # unreadable pack: continue with embedded art
+                local_index = None
+                local_token_index = None
                 local_pack_error = str(exc)
         root = Path(root)
         items: list[MediaItem] = []
@@ -7725,7 +7828,8 @@ class ThumbnailScraperApp(tk.Tk):
             seen_identities.add(identity)
             try:
                 image_path, source_kind, metadata = self.media_art_for_path(
-                    path, local_index=local_index
+                    path, local_index=local_index, local_pack_path=pack_path,
+                    local_token_index=local_token_index,
                 )
             except Exception:
                 # One unreadable file must not abort the whole scan.
@@ -7745,7 +7849,9 @@ class ThumbnailScraperApp(tk.Tk):
                     album=metadata.album,
                 )
             )
-            if progress_callback:
+            # Throttle UI progress updates: posting one per file floods the
+            # UI thread on large scans and makes the scan feel slower.
+            if progress_callback and (len(items) == 1 or len(items) % 20 == 0):
                 progress_callback(
                     "Matching media artwork",
                     len(items),
@@ -7935,12 +8041,16 @@ class ThumbnailScraperApp(tk.Tk):
         if not paths:
             return
         pack_value = self.local_pack_var.get().strip() if hasattr(self, "local_pack_var") else ""
+        pack_path = Path(pack_value).expanduser() if pack_value else None
         local_index = None
-        if pack_value:
+        local_token_index = None
+        if pack_path is not None:
             try:
-                local_index = self._media_local_index(Path(pack_value).expanduser())
+                local_index = self._media_local_index(pack_path)
+                local_token_index = self._media_local_token_index(local_index, pack_path)
             except Exception:
                 local_index = None
+                local_token_index = None
         selected_size = self.media_size_var.get()
         existing = {(item.media_path, item.size) for item in self.media_items if item.media_path}
         existing_names = {
@@ -7949,8 +8059,12 @@ class ThumbnailScraperApp(tk.Tk):
         added = 0
         invalid = 0
         failed = 0
+        game_files = 0
         for raw_path in paths:
             path = Path(raw_path)
+            if path.suffix.casefold() in GAME_FILE_EXTENSIONS:
+                game_files += 1
+                continue
             if (str(path), selected_size) in existing:
                 continue
             try:
@@ -7962,7 +8076,8 @@ class ThumbnailScraperApp(tk.Tk):
                 continue
             try:
                 image_path, source_kind, metadata = self.media_art_for_path(
-                    path, local_index=local_index
+                    path, local_index=local_index, local_pack_path=pack_path,
+                    local_token_index=local_token_index,
                 )
             except Exception:
                 failed += 1
@@ -7982,8 +8097,12 @@ class ThumbnailScraperApp(tk.Tk):
             existing.add((str(path), selected_size))
             existing_names.add((art_name.casefold(), selected_size))
             added += 1
-        if invalid or failed:
+        if invalid or failed or game_files:
             notes = []
+            if game_files:
+                notes.append(
+                    f"Skipped {game_files} known game file(s) already covered by the GBA Pack and Custom Pack scans."
+                )
             if invalid:
                 notes.append(f"Skipped {invalid} file(s) whose names cannot be used as artwork names.")
             if failed:

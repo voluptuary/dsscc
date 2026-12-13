@@ -293,12 +293,17 @@ def generate_media_artwork(
     ])
     top, bottom = _palette(seed)
     width, height = size
-    image = Image.new("RGB", size, top)
-    draw = ImageDraw.Draw(image, "RGBA")
-    for y in range(height):
-        ratio = y / max(1, height - 1)
+    # Draw the gradient tiny and upscale: a smooth result at a fraction of
+    # the per-pixel Python loop cost (matters when generating many files).
+    gradient_height = 48
+    small = Image.new("RGB", (width, gradient_height), top)
+    small_draw = ImageDraw.Draw(small)
+    for y in range(gradient_height):
+        ratio = y / max(1, gradient_height - 1)
         colour = tuple(int(top[i] + (bottom[i] - top[i]) * ratio) for i in range(3))
-        draw.line([(0, y), (width, y)], fill=colour)
+        small_draw.line([(0, y), (width, y)], fill=colour)
+    image = small.resize(size, Image.Resampling.BICUBIC)
+    draw = ImageDraw.Draw(image, "RGBA")
     # Decorative translucent circles derived from the same seed.
     digest = hashlib.sha256(seed.encode("utf-8")).digest()
     for i in range(5):

@@ -36,11 +36,18 @@ MEDIA_AUDIO_EXTENSIONS = {
 MEDIA_VIDEO_EXTENSIONS = {
     ".mp4", ".avi", ".mpg", ".mpeg", ".mov", ".mkv", ".webm", ".agv", ".gbv",
 }
+# NOTE: ".raw" is deliberately excluded too: besides being a DSSMM GBA image
+# format it is the generic extension for raw ROM dumps, and game types take
+# priority over media types in this app (see GAME_FILE_EXTENSIONS).
 MEDIA_IMAGE_EXTENSIONS = {
-    ".jpg", ".jpeg", ".bmp", ".pcx", ".lz", ".raw", ".ap",
+    ".jpg", ".jpeg", ".bmp", ".pcx", ".lz", ".ap",
     ".png", ".gif", ".webp",
 }
-MEDIA_DOCUMENT_EXTENSIONS = {".txt", ".md", ".markdown"}
+# NOTE: ".md" is deliberately NOT a media document extension here. On an SD
+# card .md files are game files (Mega Drive/Genesis ROM dumps) in practice,
+# even though DSSMM's viewer also accepts .md documents; the app's media
+# scan excludes .md explicitly (see GAME_FILE_EXTENSIONS in the main app).
+MEDIA_DOCUMENT_EXTENSIONS = {".txt", ".markdown"}
 MEDIA_EXTENSIONS = (
     MEDIA_AUDIO_EXTENSIONS
     | MEDIA_VIDEO_EXTENSIONS
