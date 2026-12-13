@@ -3484,6 +3484,44 @@ static void apply_gba_done(void *opaque) {
 /* Pane construction                                                   */
 /* ------------------------------------------------------------------ */
 
+/* Batched window moves: moving dozens of controls one-by-one repaints
+ * intermediate overlaps and leaves ghost fragments. DeferWindowPos
+ * applies the whole batch atomically, and the explicit redraw after
+ * scrolling erases any stale pixels from previous positions. */
+static HDWP g_defer = NULL;
+static int g_defer_depth = 0;
+
+static void defer_begin(void) {
+    if (g_defer_depth == 0) {
+        g_defer = BeginDeferWindowPos(256);
+    }
+    g_defer_depth++;
+}
+
+static void defer_end(void) {
+    if (g_defer_depth <= 0) return;
+    if (--g_defer_depth == 0 && g_defer) {
+        EndDeferWindowPos(g_defer);
+        g_defer = NULL;
+    }
+}
+
+static void move_ctl(HWND hwnd, int x, int y, int w, int h, UINT flags) {
+    if (!hwnd) return;
+    if (g_defer) {
+        DeferWindowPos(g_defer, hwnd, NULL, x, y, w, h, flags);
+    } else {
+        SetWindowPos(hwnd, NULL, x, y, w, h, flags);
+    }
+}
+
+static void redraw_pane(HWND pane) {
+    if (pane) {
+        RedrawWindow(pane, NULL, NULL,
+                     RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    }
+}
+
 /* Track a control for manual scrolling of the Search left panel. */
 static void scroll_track(HWND pane, HWND hwnd) {
     if (!hwnd) return;
@@ -3508,12 +3546,15 @@ static void scroll_apply(void) {
     int max_off = g_app.scroll_max - g_app.pane_h;
     if (max_off < 0) max_off = 0;
     if (g_app.scroll_offset > max_off) g_app.scroll_offset = max_off;
+    defer_begin();
     for (size_t i = 0; i < g_app.scroll_count; i++) {
         RECT *r = &g_app.scroll_orig[i];
-        SetWindowPos(g_app.scroll_items[i], NULL, r->left, r->top - g_app.scroll_offset,
-                     r->right - r->left, r->bottom - r->top,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
+        move_ctl(g_app.scroll_items[i], r->left, r->top - g_app.scroll_offset,
+                 r->right - r->left, r->bottom - r->top,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
     }
+    defer_end();
+    redraw_pane(pane);
     if (g_app.scroll_bar) {
         SCROLLINFO info;
         memset(&info, 0, sizeof(info));
@@ -3550,12 +3591,15 @@ static void gba_scroll_apply(void) {
     int max_off = g_app.gba_scroll_max - g_app.pane_h;
     if (max_off < 0) max_off = 0;
     if (g_app.gba_scroll_offset > max_off) g_app.gba_scroll_offset = max_off;
+    defer_begin();
     for (size_t i = 0; i < g_app.gba_scroll_count; i++) {
         RECT *r = &g_app.gba_scroll_orig[i];
-        SetWindowPos(g_app.gba_scroll_items[i], NULL, r->left, r->top - g_app.gba_scroll_offset,
-                     r->right - r->left, r->bottom - r->top,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
+        move_ctl(g_app.gba_scroll_items[i], r->left, r->top - g_app.gba_scroll_offset,
+                 r->right - r->left, r->bottom - r->top,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
     }
+    defer_end();
+    redraw_pane(g_app.panes[0]);
     if (g_app.gba_scroll_bar) {
         SCROLLINFO info;
         memset(&info, 0, sizeof(info));
@@ -3606,6 +3650,7 @@ static void cust_scroll_apply(void) {
     int max_off = g_app.cust_scroll_max - (g_app.pane_h - 58);
     if (max_off < 0) max_off = 0;
     if (g_app.cust_scroll_offset > max_off) g_app.cust_scroll_offset = max_off;
+    defer_begin();
     for (size_t i = 0; i < g_app.cust_scroll_count; i++) {
         RECT *r = &g_app.cust_scroll_orig[i];
         int w = (r->right - r->left) + g_app.cust_scroll_dw;
@@ -3622,10 +3667,11 @@ static void cust_scroll_apply(void) {
         } else if (GetDlgCtrlID(g_app.cust_scroll_items[i]) != IDC_C_SCAN_CANCEL) {
             flags |= SWP_SHOWWINDOW;
         }
-        SetWindowPos(g_app.cust_scroll_items[i], NULL,
-                     r->left + g_app.cust_scroll_dx, top,
-                     w, r->bottom - r->top, flags);
+        move_ctl(g_app.cust_scroll_items[i],
+                 r->left + g_app.cust_scroll_dx, top,
+                 w, r->bottom - r->top, flags);
     }
+    defer_end();
     if (g_app.cust_scroll_bar) {
         SCROLLINFO info;
         memset(&info, 0, sizeof(info));
@@ -3639,9 +3685,9 @@ static void cust_scroll_apply(void) {
         SetScrollInfo(g_app.cust_scroll_bar, SB_CTL, &info, TRUE);
         ShowWindow(g_app.cust_scroll_bar, max_off > 0 ? SW_SHOW : SW_HIDE);
     }
-    /* Moved owner-drawn controls can leave ghost fragments under some
-     * window managers; repaint the pane surface after scrolling. */
-    if (g_app.panes[2]) InvalidateRect(g_app.panes[2], NULL, TRUE);
+    /* Deferred moves are atomic, but repaint the whole pane so no
+     * stale pixels from previous control positions can survive. */
+    redraw_pane(g_app.panes[2]);
 }
 
 static void gallery_clear(void) {
@@ -5713,7 +5759,7 @@ static LRESULT CALLBACK tabs_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARA
 static void layout_place(HWND pane, int id, int x, int y, int w, int h) {
     HWND ctl = GetDlgItem(pane, id);
     if (ctl) {
-        SetWindowPos(ctl, NULL, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        move_ctl(ctl, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
     }
 }
 
@@ -5726,6 +5772,7 @@ static void layout_panes(void) {
     int pw = g_app.pane_w;
     int ph = g_app.pane_h;
     if (pw <= 0 || ph <= 0) return;
+    defer_begin();
 
     /* GBA Pack: fixed left (scrollable) and center columns; the right
      * Build Progress column absorbs the width change. */
@@ -5972,11 +6019,12 @@ static void layout_panes(void) {
                 bx += widths[i] + 8;
             }
             if (g_app.settings_saved_label) {
-                SetWindowPos(g_app.settings_saved_label, NULL, bx, btn_y + 4, 30, 22,
-                             SWP_NOZORDER | SWP_NOACTIVATE);
+                move_ctl(g_app.settings_saved_label, bx, btn_y + 4, 30, 22,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
             }
         }
     }
+    defer_end();
 }
 
 static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
