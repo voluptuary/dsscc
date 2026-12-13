@@ -46,6 +46,29 @@ class ImageConverterTests(unittest.TestCase):
         self.assertEqual(converter_app("80x80").converter_render_size(), (80, 80))
         self.assertEqual(converter_app("120x80").converter_render_size(), (120, 80))
 
+    def test_preview_image_exactly_fits_its_label(self):
+        # Regression: the preview was resized at 2x but the label was sized at
+        # 3x, leaving a dark background border around the imported image.
+        # Like the GBA Pack preview, image and label must both be thumb * 3.
+        for size, expected in (("80x80", (240, 240)), ("120x80", (360, 240))):
+            app = converter_app(size)
+            captured = {}
+
+            class FakeLabel:
+                def configure(self, **kwargs):
+                    captured.update(kwargs)
+
+            class FakePhoto:
+                def __init__(self, image):
+                    captured["image_size"] = image.size
+
+            app.converter_preview_label = FakeLabel()
+            app.converter_preview_info_var = Value("")
+            with patch.object(APP_MODULE.ImageTk, "PhotoImage", FakePhoto):
+                app.update_converter_preview()
+            self.assertEqual(captured["image_size"], expected)
+            self.assertEqual((captured["width"], captured["height"]), expected)
+
     def test_export_writes_expected_gba_bmp_and_marks_transparency(self):
         app = converter_app("120x80")
         with tempfile.TemporaryDirectory() as temp:

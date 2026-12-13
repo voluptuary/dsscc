@@ -13,6 +13,7 @@ This repository contains DS Style Card Companion, a Windows desktop app for prep
 - Native C port (`native/`): tabled by owner decision; the Python app remains the shipped product. See `native/PORT_STATUS.md` for architecture, verification state, known divergences, and remaining work before resuming it.
 - Release packaging: `.github/workflows/release.yml`. Pushing a `v*` tag builds the Windows executable on `windows-latest`, packages it with the source archive, and publishes the matching `CHANGELOG.md` section.
 - Latest published release: https://github.com/voluptuary/dsscc/releases/latest
+- Wine GUI verification (required by the bug fixing policy below): `docs/wine-verification.md`; automate it with `scripts/setup-wine-test-env.sh` then `scripts/wine-capture.sh`.
 
 ## Product and implementation rules
 
@@ -25,6 +26,16 @@ This repository contains DS Style Card Companion, a Windows desktop app for prep
 - Keep user documentation and `CHANGELOG.md` aligned with behavior changes. Release notes use a `## vX.Y.Z - concise summary` heading followed by short, past-tense bullets; use the exact section for release notes.
 - Build release executables on Windows using `build.ps1` or the Windows GitHub Actions workflow. A Linux PyInstaller build is not a Windows release artifact.
 - Do not publish, push tags, or replace release assets unless the user explicitly asks. Inspect `git status` and existing tags/releases before release work.
+
+## Bug fixing policy (mandatory)
+
+Every bug fix must follow these three steps in order, and the final summary must report the outcome of each step:
+
+1. **Verify the issue first.** Reproduce or otherwise confirm the reported defect (code inspection backed by a reproduction script, measurement, or GUI observation) *before* editing product code. State the confirmed root cause and the evidence; do not apply a speculative fix.
+2. **Find and apply the fix.** Make the smallest change that addresses the verified root cause, preserving existing compatibility. Add or update focused regression coverage for the behavior change.
+3. **Verify the fix both ways.**
+   - *In code:* re-run the reproduction/verification check and the relevant tests (see Quickstart) and show they now pass.
+   - *As a user in Wine:* run the actual application GUI under Wine, drive the affected workflow as a user would (e.g. import/open the affected item, switch to the affected tab), and inspect the rendered result (screenshot and/or pixel/geometry measurement). A Linux-only run or code reading alone does not count as Wine verification; if Wine verification is genuinely impossible in the environment, state that limitation explicitly instead of claiming it. Follow `docs/wine-verification.md` (scripts: `scripts/setup-wine-test-env.sh`, `scripts/wine-capture.sh`).
 
 ## Quickstart for repository tasks
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.0.11 - Other Media tab and preview fixes
+
+- Added an **Other Media** tab beside Custom Pack that scans an SD card for media files (never the SYSTEM folder), matches artwork from the local pack first and then from embedded tags/pictures such as MP3 ID3 album art, uses a representative video frame when ffmpeg is available and generated artwork otherwise, summarises scans in the same results dialog and report format as SD scans, and builds mirrored or CUSTOM art packs with transparency preserved.
+- Centred narrower artwork such as square album covers in 120x80 title art (IMGS) with transparent margins instead of cropping it.
+- Fixed the Image Converter preview showing a dark border around imported images by sizing the preview image and label identically, like the GBA Pack preview.
+- Made settings-save failures report a plain warning instead of failing silently, and hardened media scans/previews against corrupt or oversized images.
+
 ## v2.0.10 - Artwork matching correctness and scraping performance
 
 - Fixed sequel artwork cross-matching by keeping single-character and digit title tokens, and fixed converter exact-match ranking that preferred beta releases over matching retail art.

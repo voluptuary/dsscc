@@ -13,7 +13,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import ctypes
+import warnings
 import webbrowser
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, asdict
 import io
@@ -34,6 +36,21 @@ from thumbnail_image_data import (
 from thumbnail_rendering import fit_image_to_canvas, should_fit_art
 from rom_matching import compute_rom_hashes, strip_nointro_tags
 from json_cache import write_json_atomic
+from media_artwork import (
+    extract_video_frame,
+    find_ffmpeg,
+    generate_media_artwork,
+)
+from media_metadata import (
+    MEDIA_EXTENSIONS,
+    MEDIA_IMAGE_EXTENSIONS,
+    MEDIA_VIDEO_EXTENSIONS,
+    MediaMetadata,
+    is_media_path,
+    media_format_label,
+    media_match_candidates,
+    read_media_metadata,
+)
 from goomba_save_converter import (
     FLASHGBX_MBC3_RTC_SIZE,
     GB_MODE_GB,
@@ -53,6 +70,7 @@ from goomba_save_converter import (
 )
 
 from ezflash_gba_thumbs import (
+    MAX_SOURCE_PIXELS,
     _compatible_from_stats,
     _retry_sleep,
     _score_from_stats,
@@ -1000,6 +1018,22 @@ class CustomRomItem:
     crop: dict | None = None
     system: str = ""
     rom_relative_path: str = ""
+
+
+@dataclass
+class MediaItem:
+    """One Other Media artwork entry (mirrors CustomRomItem for media files)."""
+
+    media_path: str
+    title: str
+    new_code: str
+    image_path: str = ""
+    size: str = "80x80"
+    crop: dict | None = None
+    relative_path: str = ""
+    source_kind: str = ""
+    artist: str = ""
+    album: str = ""
 
 
 @dataclass
@@ -2828,7 +2862,19 @@ class Providers:
         raise HashLookupError(errors)
 
 
+@contextmanager
+def _suppress_decompression_bomb_warning():
+    """Silence PIL's bomb warning; our own 16MP check reports plainly instead."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+        yield
+
+
 def crop_image(image: Image.Image, size: tuple[int, int], crop: CropSettings) -> Image.Image:
+    # Reject decompression bombs by header size before any pixel work; callers
+    # already present this as a plain "could not preview/build" message.
+    if image.width * image.height > MAX_SOURCE_PIXELS:
+        raise ValueError(f"Source images cannot exceed {MAX_SOURCE_PIXELS:,} pixels.")
     # Square box-art output should contain (not crop) distinctly portrait or
     # landscape source art. Title-art and near-square sources keep legacy crop.
     if should_fit_art(image, size):
@@ -2908,6 +2954,13 @@ class ThumbnailScraperApp(tk.Tk):
         self.exceptions: list[ExceptionRule] = []
         self.custom_roms: list[CustomRomItem] = []
         self.custom_output_layout_var = tk.StringVar(value="Mirrored")
+        self.media_items: list[MediaItem] = []
+        self.media_output_layout_var = tk.StringVar(value="Mirrored")
+        self.media_build_running = False
+        self.media_scan_running = False
+        self.media_art_progress_window = None
+        self.media_scan_progress_window = None
+        self.loading_media_crop = False
         self.custom_build_system_var = tk.StringVar(value="All")
         self.esv_saver_folder_var = tk.StringVar(value="")
         self.esv_scan_status_var = tk.StringVar(value="Choose an SD card root and scan SYSTEM\\SAVER.")
@@ -2979,6 +3032,10 @@ class ThumbnailScraperApp(tk.Tk):
         self.custom_zoom_var = tk.DoubleVar(value=1.0)
         self.custom_crop_x_var = tk.DoubleVar(value=0.0)
         self.custom_crop_y_var = tk.DoubleVar(value=0.0)
+        self.media_size_var = tk.StringVar(value="80x80")
+        self.media_zoom_var = tk.DoubleVar(value=1.0)
+        self.media_crop_x_var = tk.DoubleVar(value=0.0)
+        self.media_crop_y_var = tk.DoubleVar(value=0.0)
         self.converter_size_var = tk.StringVar(value="80x80")
         self.converter_zoom_var = tk.DoubleVar(value=1.0)
         self.converter_crop_x_var = tk.DoubleVar(value=0.0)
@@ -3212,6 +3269,7 @@ class ThumbnailScraperApp(tk.Tk):
         self.build_tab = ttk.Frame(notebook, style="Panel.TFrame", padding=14)
         self.preview_tab = ttk.Frame(notebook, style="Panel.TFrame", padding=14)
         self.custom_tab = ttk.Frame(notebook, style="Panel.TFrame", padding=14)
+        self.media_tab = ttk.Frame(notebook, style="Panel.TFrame", padding=14)
         self.exceptions_tab = ttk.Frame(notebook, style="Panel.TFrame", padding=14)
         self.settings_tab = ttk.Frame(notebook, style="Panel.TFrame", padding=14)
         self.esv_sav_tab = ttk.Frame(notebook, style="Panel.TFrame", padding=14)
@@ -3219,6 +3277,7 @@ class ThumbnailScraperApp(tk.Tk):
         notebook.add(self.build_tab, text="GBA Pack")
         notebook.add(self.preview_tab, text="Search")
         notebook.add(self.custom_tab, text="Custom Pack")
+        notebook.add(self.media_tab, text="Other Media")
         notebook.add(self.exceptions_tab, text="GBA Exceptions")
         notebook.add(self.esv_sav_tab, text="ESV <-> SAV")
         notebook.add(self.image_converter_tab, text="Image Converter")
@@ -3227,6 +3286,7 @@ class ThumbnailScraperApp(tk.Tk):
         self._build_build_tab()
         self._build_preview_tab()
         self._build_custom_tab()
+        self._build_media_tab()
         self._build_exceptions_tab()
         self._build_settings_tab()
         self._build_esv_sav_tab()
@@ -3688,6 +3748,134 @@ class ThumbnailScraperApp(tk.Tk):
         )
         self.custom_build_system_combo.pack(side="left")
 
+    def _build_media_tab(self):
+        self.media_tab.columnconfigure(0, weight=1)
+        self.media_tab.rowconfigure(2, weight=1)
+        ttk.Label(self.media_tab, text="Media Artwork Entries", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        self.media_description_label = ttk.Label(
+            self.media_tab,
+            text=(
+                "Find artwork for media files (audio, video, images and documents) on your SD card. "
+                "Artwork is matched from your local pack first, then from embedded tags/pictures "
+                "(for example MP3 ID3 album art). Videos use a representative frame when ffmpeg is available (or generated artwork otherwise). At 120x80 title size, narrower artwork such as square album covers is centred with transparent sides instead of being cropped. The SYSTEM folder is never scanned. "
+                "'Mirrored' preserves full media library paths; 'Custom' uses a single folder with a 255 total file limit."
+            ),
+            style="Muted.TLabel",
+            wraplength=1000,
+        )
+        self.media_description_label.grid(row=1, column=0, sticky="w", pady=(8, 14))
+        self.media_tab.bind("<Configure>", self._sync_media_description_wrap, add="+")
+
+        body = ttk.Frame(self.media_tab, style="Panel.TFrame")
+        body.grid(row=2, column=0, sticky="nsew")
+        body.columnconfigure(0, weight=1, minsize=470)
+        body.columnconfigure(1, weight=0, minsize=175)
+        body.columnconfigure(2, weight=0, minsize=340)
+        body.rowconfigure(0, weight=1)
+
+        list_area = ttk.Frame(body, style="Panel.TFrame")
+        list_area.grid(row=0, column=0, sticky="nsew", padx=(0, 24))
+        list_area.rowconfigure(0, weight=1)
+        list_area.columnconfigure(0, weight=1)
+        self.media_tree = ttk.Treeview(list_area, columns=("name", "format", "size", "art"), show="headings", height=11, selectmode="extended")
+        for column, text, width in (("name", "Media name", 230), ("format", "Format", 120), ("size", "Size", 76), ("art", "Art source", 170)):
+            self.media_tree.heading(column, text=text)
+            self.media_tree.column(column, width=width, stretch=True)
+        media_ybar = ttk.Scrollbar(list_area, orient="vertical", command=self.media_tree.yview)
+        self.media_tree.configure(yscrollcommand=media_ybar.set)
+        self.media_tree.grid(row=0, column=0, sticky="nsew")
+        media_ybar.grid(row=0, column=1, sticky="ns")
+        media_ybar.grid_remove()
+        self._sync_tree_columns(self.media_tree, {"name": 0.42, "format": 0.20, "size": 0.14, "art": 0.24})
+        self.media_scroll_sync = self._sync_tree_scrollbar(self.media_tree, media_ybar)
+        self.media_tree.bind("<<TreeviewSelect>>", lambda _event: self.on_media_selection_changed())
+        self.media_tree.bind("<Button-1>", self.on_media_tree_click, add="+")
+
+        def scroll_media_tree(event):
+            self.media_tree.yview_scroll(int(-1 * (event.delta / 120)), "units")
+            return "break"
+
+        self.media_tree.bind("<MouseWheel>", scroll_media_tree)
+
+        actions = ttk.Frame(body, style="Panel.TFrame")
+        actions.grid(row=0, column=1, sticky="n", padx=(0, 24))
+        self.scan_media_button = ttk.Button(actions, text="Scan Media Card…", style="Accent.TButton", command=self.scan_media_card)
+        self.scan_media_button.pack(anchor="w", fill="x", pady=(0, 12))
+        ttk.Button(actions, text="Add Media Files…", command=self.add_media_files).pack(anchor="w", fill="x", pady=(0, 8))
+        ttk.Button(actions, text="Add Name…", command=self.add_media_name).pack(anchor="w", fill="x", pady=(0, 8))
+        ttk.Button(actions, text="Set Image…", command=self.set_media_image).pack(anchor="w", fill="x", pady=(0, 8))
+        ttk.Button(actions, text="Remove Selected", command=self.remove_media_items).pack(anchor="w", fill="x", pady=(0, 8))
+        ttk.Button(actions, text="Clear All", command=self.clear_all_media_items).pack(anchor="w", fill="x", pady=(0, 16))
+        ttk.Label(actions, text="Thumbnail Size").pack(anchor="w")
+        media_size_combo = ttk.Combobox(actions, textvariable=self.media_size_var, values=["80x80", "120x80"], state="readonly", width=18)
+        media_size_combo.pack(anchor="w", fill="x", pady=(4, 12))
+        media_size_combo.bind("<<ComboboxSelected>>", lambda _event: self.apply_media_size_to_selection())
+        ttk.Label(actions, text="Name (Custom)").pack(anchor="w")
+        self.media_code_var = tk.StringVar()
+        ttk.Entry(actions, textvariable=self.media_code_var, width=22).pack(anchor="w", fill="x", pady=(4, 8))
+        ttk.Label(actions, text="Output Layout").pack(anchor="w")
+        media_layout_combo = ttk.Combobox(
+            actions,
+            textvariable=self.media_output_layout_var,
+            values=["Mirrored", "Custom"],
+            state="readonly",
+            width=18,
+        )
+        media_layout_combo.pack(anchor="w", fill="x", pady=(4, 5))
+        media_layout_combo.bind("<<ComboboxSelected>>", lambda _event: self.on_media_output_layout_changed())
+        ttk.Label(
+            actions,
+            text="Mirrored artwork follows media library paths. Custom artwork uses one folder and supports up to 255 files.",
+            style="Muted.TLabel",
+            wraplength=170,
+        ).pack(anchor="w", pady=(0, 8))
+        ttk.Button(actions, text="Apply Name", command=self.apply_media_code).pack(anchor="w", fill="x", pady=(0, 16))
+
+        right = ttk.Frame(body, style="Panel.TFrame")
+        right.grid(row=0, column=2, sticky="nw")
+        right.columnconfigure(0, weight=1)
+        ttk.Label(right, text="Entry Preview", style="Section.TLabel").pack(anchor="w")
+        self.media_preview_label = tk.Label(
+            right,
+            bg="#101a29",
+            fg="#aebfd2",
+            text="Select an entry to preview its image.",
+            # Text-mode sizes are characters/lines (like the GBA Pack preview
+            # placeholder); image-mode sizes set later are pixels. A large
+            # character width here would blow the layout up to a blank box.
+            width=42,
+            height=2,
+            font=("Segoe UI", 10),
+        )
+        self.media_preview_label.pack(anchor="w", pady=(8, 6))
+        self.media_preview_info = ttk.Label(right, text="Select an entry to preview its image.", style="Muted.TLabel", wraplength=340)
+        self.media_preview_info.pack(anchor="w")
+        crop_row = ttk.Frame(right, style="Panel.TFrame")
+        crop_row.pack(anchor="w", pady=(12, 0))
+        for label, var, from_, to in (("Zoom", self.media_zoom_var, 1.0, 3.0), ("Move X", self.media_crop_x_var, -100, 100), ("Move Y", self.media_crop_y_var, -100, 100)):
+            control = ttk.Frame(crop_row, style="Panel.TFrame")
+            control.pack(side="left", padx=(0, 10))
+            ttk.Label(control, text=label).pack(anchor="w")
+            tk.Scale(control, variable=var, from_=from_, to=to, resolution=0.05 if label == "Zoom" else 1, orient="horizontal", length=120, bg="#152235", fg="#edf4fb", troughcolor="#101a29", activebackground="#263a57", highlightthickness=0, command=lambda _v: self.on_media_crop_changed()).pack(anchor="w")
+
+        media_footer = ttk.Frame(self.media_tab, style="Panel.TFrame")
+        media_footer.grid(row=3, column=0, sticky="ew", pady=(12, 0))
+        self.build_media_art_button = ttk.Button(
+            media_footer,
+            text="Build Pack",
+            style="Accent.TButton",
+            command=self.build_media_output,
+        )
+        self.build_media_art_button.pack(side="left")
+        ttk.Label(
+            media_footer,
+            text="Artwork packs are written like Custom Pack packs (IMGS/IMGS2, Mirrored or CUSTOM). The SYSTEM folder is never scanned.",
+            style="Muted.TLabel",
+        ).pack(side="left", padx=(8, 0))
+
+    def _sync_media_description_wrap(self, event):
+        self.media_description_label.configure(wraplength=max(120, event.width - 40))
+
     def _sync_custom_description_wrap(self, event):
         self.custom_description_label.configure(wraplength=max(120, event.width - 40))
 
@@ -3947,7 +4135,7 @@ class ThumbnailScraperApp(tk.Tk):
             self.converter_preview_info_var.set(f"Could not render preview: {exc}")
             return
         width, height = thumb.size
-        preview = thumb.resize((width * 2, height * 2), Image.Resampling.NEAREST)
+        preview = thumb.resize((width * 3, height * 3), Image.Resampling.NEAREST)
         self.converter_preview_photo = ImageTk.PhotoImage(preview)
         self.converter_preview_label.configure(
             image=self.converter_preview_photo,
@@ -4484,6 +4672,44 @@ class ThumbnailScraperApp(tk.Tk):
         self.settings_saved_indicator = ttk.Label(actions, text="", style="SettingsSaved.TLabel")
         self.settings_saved_indicator.pack(side="left", padx=(8, 0))
 
+        ffmpeg_row = help_row + 2
+        ttk.Label(
+            self.settings_tab, text="Other Media video frames (optional)", style="Section.TLabel"
+        ).grid(row=ffmpeg_row, column=0, columnspan=3, sticky="w", pady=(20, 6))
+        ttk.Label(
+            self.settings_tab,
+            text=(
+                "ffmpeg is not included with the app. The Other Media tab uses it, when available, to take a representative "
+                "frame from videos that have no local-pack or embedded artwork. Without it, MJPEG and uncompressed AVI "
+                "videos still provide a frame, and other files use generated artwork instead.\n"
+                "To enable video frames: install ffmpeg, then either put ffmpeg.exe beside the app (in the app folder, or an "
+                "ffmpeg folder inside it) or add the folder containing ffmpeg.exe to your PATH, and restart the app."
+            ),
+            style="Muted.TLabel",
+            wraplength=700,
+        ).grid(row=ffmpeg_row + 1, column=1, columnspan=2, sticky="w", padx=(10, 8))
+        ffmpeg_actions = ttk.Frame(self.settings_tab, style="Panel.TFrame")
+        ffmpeg_actions.grid(row=ffmpeg_row + 2, column=1, columnspan=2, sticky="w", pady=(8, 0), padx=(10, 8))
+        ttk.Button(
+            ffmpeg_actions,
+            text="Get ffmpeg",
+            command=lambda: webbrowser.open("https://ffmpeg.org/download.html"),
+        ).pack(side="left", padx=(0, 8))
+        self.ffmpeg_status_var = tk.StringVar(value="")
+        ttk.Label(
+            ffmpeg_actions, textvariable=self.ffmpeg_status_var, style="Muted.TLabel"
+        ).pack(side="left")
+        self.refresh_ffmpeg_status()
+
+    def refresh_ffmpeg_status(self):
+        if not hasattr(self, "ffmpeg_status_var"):
+            return
+        found = self._ffmpeg_executable()
+        if found:
+            self.ffmpeg_status_var.set(f"ffmpeg: found ({found})")
+        else:
+            self.ffmpeg_status_var.set("ffmpeg: not found (videos will use generated artwork instead)")
+
     def save_settings_from_button(self):
         self.settings_saved_indicator.configure(text="")
         try:
@@ -4890,6 +5116,10 @@ class ThumbnailScraperApp(tk.Tk):
             self.minsize(*self.default_minimum_size)
         if selected_tab == "Custom Pack":
             self.update_custom_preview()
+        if selected_tab == "Other Media":
+            self.update_media_preview()
+        if selected_tab == "Settings":
+            self.refresh_ffmpeg_status()
 
     def update_local_pack_label(self):
         if not hasattr(self, "local_pack_label"):
@@ -6958,9 +7188,9 @@ class ThumbnailScraperApp(tk.Tk):
             self.custom_preview_info.configure(text=f"{item.new_code}.bmp — no image set")
             return
         try:
-            image = Image.open(item.image_path)
             w, h, _folder = self.size_details(item.size)
-            thumb = crop_image(image, (w, h), crop)
+            with Image.open(item.image_path) as image:
+                thumb = crop_image(image, (w, h), crop)
             preview = thumb.resize((w * 3, h * 3), Image.Resampling.NEAREST)
             self.custom_preview_photo = ImageTk.PhotoImage(preview)
             self.custom_preview_label.configure(image=self.custom_preview_photo, width=w * 3, height=h * 3)
@@ -7170,6 +7400,1039 @@ class ThumbnailScraperApp(tk.Tk):
         if failed_count:
             extra += f"\nFailed entries: {failed_count}."
         messagebox.showinfo(APP_NAME, f"Art pack created:\n{run_dir}{extra}")
+
+    # -- Other Media tab ---------------------------------------------------------
+    # Mirrors the Custom Pack tab, adapted for media files: scan the SD card
+    # for media (never the SYSTEM folder), match the local pack first, then
+    # embedded metadata art, then preview/build with the same crop and BMP
+    # transparency handling as game artwork.
+
+    def iter_media_files_on_sd(self, root: Path, progress_callback=None):
+        """Yield media files under ``root`` incrementally, in a stable walk.
+
+        The SYSTEM directory is never scanned: a root that is itself named
+        SYSTEM yields nothing, and any folder named SYSTEM (any case, any
+        depth) is pruned. Mirrors iter_supported_files_on_sd()'s other
+        exclusions (hidden folders/files, IMGS/IMGS2 at any depth, and the
+        kernel/system folders at the SD root).
+        """
+        root_path = Path(root)
+        if root_path.name.casefold() == "system":
+            if progress_callback:
+                progress_callback(
+                    "Media scan skipped", 1, 1,
+                    "The SYSTEM folder is never scanned for media files.",
+                )
+            return
+        folders_visited = 0
+        found_count = 0
+        skipped_folders = 0
+        for current, directories, filenames in os.walk(root):
+            folders_visited += 1
+            current_path = Path(current)
+            try:
+                relative_parts = current_path.relative_to(root_path).parts
+            except ValueError:
+                relative_parts = current_path.parts
+            in_system_dir = any(part.casefold() == "system" for part in relative_parts)
+            at_root = current_path == root_path
+            kept = []
+            for name in directories:
+                folded = name.casefold()
+                if name.startswith("."):
+                    skipped_folders += 1
+                    continue
+                if folded == "system":
+                    skipped_folders += 1
+                    continue
+                if folded in ("imgs", "imgs2") or (at_root and folded in SCAN_EXCLUDED_FOLDERS):
+                    skipped_folders += 1
+                    continue
+                kept.append(name)
+            directories[:] = kept
+            directories.sort(key=str.casefold)
+            filenames.sort(key=str.casefold)
+            if not in_system_dir:
+                for filename in filenames:
+                    if filename.startswith("."):
+                        continue
+                    path = current_path / filename
+                    if not is_media_path(path):
+                        continue
+                    found_count += 1
+                    yield path
+            if progress_callback and (folders_visited == 1 or folders_visited % 8 == 0):
+                progress_callback(
+                    "Scanning SD card folders for media",
+                    None,
+                    None,
+                    f"Folders visited: {folders_visited:,}; media files found: {found_count:,}",
+                )
+        if progress_callback:
+            skipped_note = f" Skipped {skipped_folders:,} excluded/hidden folder(s)." if skipped_folders else ""
+            progress_callback(
+                "Media folder scan complete",
+                1,
+                1,
+                f"Found {found_count:,} media files in {folders_visited:,} folders.{skipped_note}",
+            )
+
+    def _media_local_index(self, pack_path: Path):
+        primary, europe = iter_art_files(Path(pack_path))
+        return build_art_index(primary + europe)
+
+    def _media_find_local_art(self, candidates: list[str], local_index) -> Path | None:
+        """Exact local-pack match first (any candidate), then fuzzy for the
+        filename stem / title candidates (the first two), as elsewhere."""
+        if not local_index:
+            return None
+        for candidate in candidates:
+            group = local_index.get(exact_index_key(candidate))
+            if group:
+                return group[0].path
+        for candidate in candidates[:2]:
+            art = find_best_art(candidate, local_index)
+            if art:
+                return art.path
+        return None
+
+    def _cache_media_picture(self, media_path: Path, picture: bytes | None) -> Path | None:
+        """Validate embedded picture bytes and cache them as a PNG file.
+
+        Alpha is preserved (RGBA) exactly like other artwork sources, so the
+        BMP writer can emit the DST1 transparency marker for transparent
+        embedded art. Returns None for invalid/oversized pictures.
+        """
+        if not picture:
+            return None
+        try:
+            with _suppress_decompression_bomb_warning(), Image.open(io.BytesIO(picture)) as opened:
+                # Header size first: never decode a decompression bomb.
+                if opened.width * opened.height > MAX_SOURCE_PIXELS:
+                    return None
+                opened.load()
+                has_alpha = "A" in opened.getbands() or (
+                    opened.mode == "P" and "transparency" in opened.info
+                )
+                image = opened.convert("RGBA" if has_alpha else "RGB")
+        except Exception:
+            return None
+        try:
+            stat = media_path.stat()
+            identity = (
+                f"{media_path.resolve()}\0{stat.st_mtime_ns}\0{stat.st_size}\0{len(picture)}"
+            )
+        except OSError:
+            identity = f"{media_path}\0{len(picture)}"
+        digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32]
+        cache_path = self.base_dir / CACHE_FOLDER_NAME / "Other Media artwork" / f"{digest}.png"
+        if not cache_path.exists():
+            try:
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                image.save(cache_path, "PNG")
+            except OSError:
+                return None  # fall through to other art sources / no-art
+        return cache_path
+
+    @staticmethod
+    def _media_display_title(path: Path, metadata: MediaMetadata) -> str:
+        if metadata.artist and metadata.title:
+            return f"{metadata.artist} - {metadata.title}"
+        return metadata.title or path.stem
+
+    def _ffmpeg_executable(self) -> str | None:
+        """ffmpeg if available (never bundled): $DSSCC_FFMPEG, beside the app
+        (ffmpeg.exe / ffmpeg/ffmpeg.exe, for frozen builds), then PATH."""
+        if getattr(self, "_ffmpeg_checked", False):
+            return getattr(self, "_ffmpeg_path", None)
+        candidates = [
+            self.base_dir / "ffmpeg.exe",
+            self.base_dir / "ffmpeg" / "ffmpeg.exe",
+            self.base_dir / "ffmpeg" / "ffmpeg",
+            self.base_dir / "tools" / "ffmpeg.exe",
+        ]
+        found = find_ffmpeg(extra_candidates=candidates)
+        self._ffmpeg_checked = True
+        self._ffmpeg_path = found
+        return found
+
+    def media_art_for_path(
+        self, path: Path, local_index=None, local_pack_path: Path | None = None,
+    ) -> tuple[str, str, MediaMetadata]:
+        """Resolve artwork for one media file.
+
+        Priority: (1) local pack by filename/metadata candidates, (2) art
+        embedded in the file's own tags, (3) the file itself when it is an
+        image, (4) a representative video frame (ffmpeg when available, or
+        a pure-Python AVI frame), (5) generated title-card artwork from the
+        file's metadata/filename. Returns (image_path, source_kind,
+        metadata). The local pack is read-only here.
+        """
+        path = Path(path)
+        metadata = read_media_metadata(path)
+        if local_index is None and local_pack_path is not None:
+            try:
+                local_index = self._media_local_index(Path(local_pack_path))
+            except (OSError, ValueError):
+                local_index = None
+        if local_index:
+            art_path = self._media_find_local_art(
+                media_match_candidates(path, metadata), local_index
+            )
+            if art_path is not None:
+                return str(art_path), "Local Pack", metadata
+        if metadata.picture:
+            cached = self._cache_media_picture(path, metadata.picture)
+            if cached is not None:
+                return str(cached), "Embedded Art", metadata
+        if path.suffix.casefold() in MEDIA_IMAGE_EXTENSIONS:
+            try:
+                with _suppress_decompression_bomb_warning(), Image.open(path) as opened:
+                    if opened.width * opened.height <= MAX_SOURCE_PIXELS:
+                        opened.load()
+                        return str(path), "Image File", metadata
+            except Exception:
+                pass
+        if path.suffix.casefold() in MEDIA_VIDEO_EXTENSIONS:
+            try:
+                frame = extract_video_frame(path, ffmpeg=self._ffmpeg_executable())
+            except Exception:
+                frame = None
+            if frame:
+                cached = self._cache_media_picture(path, frame)
+                if cached is not None:
+                    return str(cached), "Video Frame", metadata
+        try:
+            generated = generate_media_artwork(path, metadata)
+        except Exception:
+            generated = None
+        if generated:
+            cached = self._cache_media_picture(path, generated)
+            if cached is not None:
+                return str(cached), "Generated Art", metadata
+        return "", "", metadata
+
+    def _media_render_thumb(self, image: Image.Image, size: tuple[int, int], crop: CropSettings) -> Image.Image:
+        """Render one media thumbnail, preserving transparency.
+
+        At 120x80 title size (IMGS), artwork narrower than the 3:2 canvas
+        (for example a square album cover) is fit-centred in the canvas with
+        transparent margins instead of being crop-filled, so the whole image
+        stays visible. Wider artwork keeps the normal crop behaviour, and
+        80x80 keeps crop_image's existing square contain behaviour. Zoom and
+        move still apply through fit_image_to_canvas's crop offsets.
+        """
+        if size == (120, 80) and image.height > 0 and image.width / image.height < 1.5:
+            return fit_image_to_canvas(image, size, crop.zoom, crop.x, crop.y)
+        return crop_image(image, size, crop)
+
+    def scan_media_card(self):
+        if self.media_scan_running:
+            return
+        selected = filedialog.askdirectory(
+            title="Choose the root of the SD card (the SYSTEM folder is never scanned)"
+        )
+        if not selected:
+            return
+        root = Path(selected)
+        if root.name.casefold() == "system":
+            messagebox.showwarning(
+                APP_NAME,
+                "The SYSTEM folder is never scanned for media files.\n\n"
+                "Choose the SD card root or the folder containing your media instead.",
+            )
+            return
+        self.start_media_scan(root)
+
+    def _request_media_scan_cancel(self):
+        vars(self)["_media_scan_cancel_requested"] = True
+        self.status_var.set("Cancelling media scan after the current item…")
+
+    def start_media_scan(self, root: Path):
+        if self.media_scan_running:
+            return
+        self.media_scan_running = True
+        vars(self)["_media_scan_cancel_requested"] = False
+        self.scan_media_button.configure(state="disabled")
+        self.status_var.set(f"Scanning for media under {root} (SYSTEM is never scanned)…")
+        self.media_scan_progress_window = OperationProgressWindow(
+            self,
+            "Scan Media Card",
+            "Scanning folders on the SD card for media…",
+            cancel_callback=self._request_media_scan_cancel,
+        )
+        pack_value = self.local_pack_var.get().strip() if hasattr(self, "local_pack_var") else ""
+        pack_path = Path(pack_value).expanduser() if pack_value else None
+        size = self.media_size_var.get()
+
+        def report_progress(heading, current=None, total=None, detail=""):
+            self.queue_operation_progress(
+                "media_scan_progress_window", heading, current, total, detail
+            )
+
+        def worker():
+            try:
+                result = self._media_scan_worker(root, size, pack_path, report_progress)
+                self.after(0, lambda: self.finish_media_scan(result))
+            except Exception as exc:
+                self.after(0, lambda error=exc: self.fail_media_scan(error))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _media_scan_worker(self, root: Path, size: str, pack_path: Path | None, progress_callback=None):
+        local_index = None
+        local_pack_error = ""
+        if pack_path is not None:
+            if progress_callback:
+                progress_callback("Preparing local pack index", None, None, str(pack_path))
+            try:
+                local_index = self._media_local_index(pack_path)
+            except Exception as exc:  # unreadable pack: continue with embedded art
+                local_pack_error = str(exc)
+        root = Path(root)
+        items: list[MediaItem] = []
+        found_files = 0
+        invalid_names = 0
+        duplicate_names = 0
+        failed_files = 0
+        failed_paths: list[str] = []
+        seen_identities: set[tuple[str, str]] = set()
+        cancelled = False
+        for path in self.iter_media_files_on_sd(root, progress_callback):
+            found_files += 1
+            if vars(self).get("_media_scan_cancel_requested", False):
+                cancelled = True
+                break
+            try:
+                art_name = validate_custom_art_name(path.stem)
+            except ValueError:
+                invalid_names += 1
+                continue
+            try:
+                relative_path = relative_path_from_root(root, path)
+            except (OSError, ValueError):
+                relative_path = path.name
+            # Files sharing a basename in one folder (song.mp3 + song.flac)
+            # share one kernel artwork file; keep the first and count the rest
+            # instead of letting them block the whole build later.
+            identity = (
+                str(Path(relative_path).with_suffix("")).replace("\\", "/").casefold(),
+                size,
+            )
+            if identity in seen_identities:
+                duplicate_names += 1
+                continue
+            seen_identities.add(identity)
+            try:
+                image_path, source_kind, metadata = self.media_art_for_path(
+                    path, local_index=local_index
+                )
+            except Exception:
+                # One unreadable file must not abort the whole scan.
+                failed_files += 1
+                failed_paths.append(str(path))
+                image_path, source_kind, metadata = "", "", MediaMetadata()
+            items.append(
+                MediaItem(
+                    str(path),
+                    self._media_display_title(path, metadata),
+                    art_name,
+                    image_path=image_path,
+                    size=size,
+                    relative_path=relative_path,
+                    source_kind=source_kind,
+                    artist=metadata.artist,
+                    album=metadata.album,
+                )
+            )
+            if progress_callback:
+                progress_callback(
+                    "Matching media artwork",
+                    len(items),
+                    None,
+                    f"{path.name} → {source_kind or 'No art found'}",
+                )
+        return {
+            "files": found_files,
+            "items": items,
+            "invalid_names": invalid_names,
+            "duplicate_names": duplicate_names,
+            "failed_files": failed_files,
+            "failed_paths": failed_paths,
+            "cancelled": cancelled,
+            "local_pack_error": local_pack_error,
+        }
+
+    def finish_media_scan(self, result: dict):
+        self.close_operation_progress("media_scan_progress_window")
+        items = result.get("items", [])
+        existing = {(item.media_path, item.size) for item in self.media_items}
+        additions = [item for item in items if (item.media_path, item.size) not in existing]
+        first_new = len(self.media_items)
+        self.media_items.extend(additions)
+        self.refresh_media_items(
+            list(range(first_new, len(self.media_items))) if additions else []
+        )
+        self.save_settings()
+        self.media_scan_running = False
+        if hasattr(self, "scan_media_button"):
+            self.scan_media_button.configure(state="normal")
+        result = {
+            **result,
+            "files": result.get(
+                "files",
+                len(items) + int(result.get("invalid_names", 0)) + int(result.get("duplicate_names", 0)),
+            ),
+            "matched_files": sum(1 for item in items if item.image_path),
+            "additions": additions,
+        }
+        if result.get("cancelled"):
+            self.status_var.set(f"Media scan cancelled. Added {len(additions)} media artwork entries.")
+        else:
+            self.status_var.set(f"Media scan complete. Added {len(additions)} media artwork entries.")
+        self.show_media_scan_results(result)
+
+    @staticmethod
+    def _media_scan_report_lines(result: dict) -> list[str]:
+        """Report lines in the same format as show_sd_scan_results()."""
+        report_lines = []
+        items = result.get("items", [])
+        source_kinds = ("Local Pack", "Embedded Art", "Image File", "Video Frame", "Generated Art")
+        for kind in source_kinds:
+            paths = [item.media_path for item in items if item.source_kind == kind]
+            if not paths:
+                continue
+            count = len(paths)
+            if count < 5:
+                report_lines.append(f"{kind} matched {count} file{'s' if count != 1 else ''}:")
+                report_lines.extend(f"  - {path}" for path in paths)
+            else:
+                report_lines.append(f"{count:,} files were found with {kind} artwork.")
+        def file_name(value: str) -> str:
+            return str(value).replace("\\", "/").rsplit("/", 1)[-1]
+
+        notes = []
+        for path in result.get("failed_paths", []):
+            notes.append(f"No artwork could be read for {file_name(path)}.")
+        # Items listed without artwork and without a recorded read failure
+        # can only occur when generation also failed; report them the same way.
+        failed_named = {file_name(p) for p in result.get("failed_paths", [])}
+        for item in items:
+            if not item.image_path and file_name(item.media_path) not in failed_named:
+                notes.append(f"No artwork match found for {item.new_code}.")
+        if result.get("invalid_names"):
+            notes.append(
+                f"Skipped {result['invalid_names']:,} file{'s' if result['invalid_names'] != 1 else ''} whose names cannot be used as artwork names."
+            )
+        if result.get("duplicate_names"):
+            duplicates = result["duplicate_names"]
+            notes.append(
+                f"Skipped {duplicates:,} duplicate file{'s' if duplicates != 1 else ''} that {'share' if duplicates != 1 else 'shares'} an artwork name with a file already listed (for example song.mp3 and song.flac)."
+            )
+        if result.get("local_pack_error"):
+            notes.append(
+                "  Lookup details: your local artwork pack folder could not be read, so embedded and generated artwork were used instead. "
+                f"Check that the Local Pack folder is set correctly in the GBA Pack tab. ({result['local_pack_error']})"
+            )
+        if result.get("cancelled"):
+            notes.append("Scan cancelled; entries found so far were kept.")
+        if report_lines and notes:
+            report_lines.append("")
+        report_lines.extend(notes)
+        return report_lines
+
+    def show_media_scan_results(self, result: dict):
+        """Media scan summary dialog, mirroring show_sd_scan_results()."""
+        report_lines = self._media_scan_report_lines(result)
+        report_dir = sd_scan_report_directory(self.base_dir)
+        report_dir.mkdir(parents=True, exist_ok=True)
+        report_path = report_dir / f"media_scan_{time.strftime('%Y-%m-%d_%H-%M-%S')}.txt"
+        counter = 2
+        while report_path.exists():
+            report_path = report_dir / f"media_scan_{time.strftime('%Y-%m-%d_%H-%M-%S')}_{counter}.txt"
+            counter += 1
+        if report_lines:
+            report_text = "\n".join(report_lines)
+        elif result.get("files", 0):
+            report_text = "Artwork matches were found for all scanned media files."
+        else:
+            report_text = "No media files were found."
+        report_path.write_text(report_text + "\n", encoding="utf-8")
+        report_path.with_suffix(".json").write_text(
+            json.dumps(
+                {
+                    "files": result.get("files", 0),
+                    "matched_files": result.get("matched_files", 0),
+                    "additions": len(result.get("additions", [])),
+                    "items": [asdict(item) for item in result.get("items", [])],
+                },
+                ensure_ascii=False,
+                indent=2,
+            ) + "\n",
+            encoding="utf-8",
+        )
+
+        dialog = tk.Toplevel(self)
+        dialog.title("Media Scan Results")
+        dialog.configure(bg="#152235")
+        dialog.transient(self)
+        dialog.geometry("620x360")
+        dialog.minsize(520, 280)
+        dialog.columnconfigure(0, weight=1)
+        dialog.rowconfigure(2, weight=1)
+        ttk.Label(dialog, text="Media library scan complete", style="Section.TLabel").grid(
+            row=0, column=0, sticky="w", padx=18, pady=(18, 6)
+        )
+        summary = (
+            f"Found {result.get('files', 0):,} supported files, matched {result.get('matched_files', 0):,}, "
+            f"and added {len(result.get('additions', []))} artwork entries."
+        )
+        ttk.Label(dialog, text=summary, style="Muted.TLabel", wraplength=570).grid(
+            row=1, column=0, sticky="w", padx=18, pady=(0, 10)
+        )
+        text_box = tk.Text(
+            dialog,
+            bg="#101a29",
+            fg="#edf4fb",
+            insertbackground="#edf4fb",
+            relief="flat",
+            wrap="word",
+            font=("Segoe UI", 9),
+        )
+        text_box.grid(row=2, column=0, sticky="nsew", padx=(18, 0), pady=(0, 12))
+        text_scrollbar = ttk.Scrollbar(dialog, orient="vertical", command=text_box.yview)
+        text_scrollbar.grid(row=2, column=1, sticky="ns", padx=(0, 18), pady=(0, 12))
+        text_box.configure(yscrollcommand=text_scrollbar.set)
+        text_box.insert("1.0", report_text)
+        text_box.configure(state="disabled")
+        ttk.Label(dialog, text=f"Saved report: {report_path}", style="Muted.TLabel", wraplength=570).grid(
+            row=3, column=0, sticky="w", padx=18, pady=(0, 10)
+        )
+        ttk.Button(dialog, text="Done", style="Accent.TButton", command=dialog.destroy).grid(
+            row=4, column=0, sticky="e", padx=18, pady=(0, 18)
+        )
+
+    def fail_media_scan(self, error: Exception):
+        self.close_operation_progress("media_scan_progress_window")
+        self.media_scan_running = False
+        if hasattr(self, "scan_media_button"):
+            self.scan_media_button.configure(state="normal")
+        self.status_var.set("Media scan failed.")
+        detail = str(error).strip()
+        if not detail:
+            detail = "The error did not include additional details."
+        messagebox.showwarning(
+            APP_NAME,
+            f"Media scan failed ({type(error).__name__}).\n\n{detail}",
+        )
+
+    def add_media_files(self):
+        pattern = " ".join(f"*{ext}" for ext in sorted(MEDIA_EXTENSIONS))
+        paths = filedialog.askopenfilenames(
+            title="Choose media files",
+            filetypes=[("Media files", pattern), ("All files", "*.*")],
+        )
+        if not paths:
+            return
+        pack_value = self.local_pack_var.get().strip() if hasattr(self, "local_pack_var") else ""
+        local_index = None
+        if pack_value:
+            try:
+                local_index = self._media_local_index(Path(pack_value).expanduser())
+            except Exception:
+                local_index = None
+        selected_size = self.media_size_var.get()
+        existing = {(item.media_path, item.size) for item in self.media_items if item.media_path}
+        existing_names = {
+            (item.new_code.casefold(), item.size) for item in self.media_items if not item.relative_path
+        }
+        added = 0
+        invalid = 0
+        failed = 0
+        for raw_path in paths:
+            path = Path(raw_path)
+            if (str(path), selected_size) in existing:
+                continue
+            try:
+                art_name = validate_custom_art_name(path.stem)
+            except ValueError:
+                invalid += 1
+                continue
+            if (art_name.casefold(), selected_size) in existing_names:
+                continue
+            try:
+                image_path, source_kind, metadata = self.media_art_for_path(
+                    path, local_index=local_index
+                )
+            except Exception:
+                failed += 1
+                image_path, source_kind, metadata = "", "", MediaMetadata()
+            self.media_items.append(
+                MediaItem(
+                    str(path),
+                    self._media_display_title(path, metadata),
+                    art_name,
+                    image_path=image_path,
+                    size=selected_size,
+                    source_kind=source_kind,
+                    artist=metadata.artist,
+                    album=metadata.album,
+                )
+            )
+            existing.add((str(path), selected_size))
+            existing_names.add((art_name.casefold(), selected_size))
+            added += 1
+        if invalid or failed:
+            notes = []
+            if invalid:
+                notes.append(f"Skipped {invalid} file(s) whose names cannot be used as artwork names.")
+            if failed:
+                notes.append(
+                    f"{failed} file(s) could not be read and were added without artwork. "
+                    "You can set an image for them with Set Image."
+                )
+            messagebox.showwarning(APP_NAME, "\n".join(notes))
+        if added:
+            self.refresh_media_items()
+            self.save_settings()
+            self.status_var.set(f"Added {added} media entries.")
+
+    def add_media_name(self):
+        dialog = tk.Toplevel(self)
+        dialog.title("Add Media Art Name")
+        dialog.configure(bg="#152235")
+        dialog.transient(self)
+        dialog.grab_set()
+        dialog.resizable(False, False)
+        ttk.Label(dialog, text="Media filename (without extension)").grid(row=0, column=0, sticky="w", padx=16, pady=(16, 6))
+        name_var = tk.StringVar()
+        entry = ttk.Entry(dialog, textvariable=name_var, width=42)
+        entry.grid(row=1, column=0, sticky="ew", padx=16)
+        ttk.Label(dialog, text="For example: My Mix Tape or Holiday Clip", style="Muted.TLabel").grid(row=2, column=0, sticky="w", padx=16, pady=(6, 12))
+        buttons = ttk.Frame(dialog, style="Panel.TFrame")
+        buttons.grid(row=3, column=0, sticky="e", padx=16, pady=(0, 16))
+
+        def add():
+            try:
+                name = validate_custom_art_name(name_var.get())
+            except ValueError as exc:
+                messagebox.showwarning(APP_NAME, str(exc), parent=dialog)
+                return
+            selected_size = self.media_size_var.get()
+            if (name.casefold(), selected_size) in {
+                (item.new_code.casefold(), item.size) for item in self.media_items
+            }:
+                messagebox.showinfo(APP_NAME, "That name and size are already in the list.", parent=dialog)
+                return
+            self.media_items.append(MediaItem("", name, name, size=selected_size))
+            self.refresh_media_items([len(self.media_items) - 1])
+            self.save_settings()
+            self.status_var.set(f"Added {name}.")
+            dialog.destroy()
+
+        ttk.Button(buttons, text="Cancel", command=dialog.destroy).pack(side="right", padx=(8, 0))
+        ttk.Button(buttons, text="Add", style="Accent.TButton", command=add).pack(side="right")
+        entry.bind("<Return>", lambda _event: add())
+        entry.focus_set()
+
+    def selected_media_indices(self) -> list[int]:
+        if not hasattr(self, "media_tree"):
+            return []
+        indices = []
+        for item_id in self.media_tree.selection():
+            try:
+                indices.append(int(item_id))
+            except ValueError:
+                pass
+        return indices
+
+    def on_media_tree_click(self, event):
+        if self.media_tree.identify_region(event.x, event.y) in ("heading", "separator"):
+            return
+        if self.media_tree.identify_row(event.y):
+            return
+        self.media_tree.selection_remove(self.media_tree.selection())
+        self.media_tree.focus("")
+        self.set_media_crop_controls(CropSettings())
+        self.after_idle(self.update_media_preview)
+
+    def media_crop(self) -> CropSettings:
+        return CropSettings(self.media_zoom_var.get(), self.media_crop_x_var.get(), self.media_crop_y_var.get())
+
+    def set_media_crop_controls(self, crop: CropSettings):
+        self.loading_media_crop = True
+        try:
+            self.media_zoom_var.set(crop.zoom)
+            self.media_crop_x_var.set(crop.x)
+            self.media_crop_y_var.set(crop.y)
+        finally:
+            self.loading_media_crop = False
+
+    def on_media_selection_changed(self):
+        indices = self.selected_media_indices()
+        if len(indices) == 1:
+            item = self.media_items[indices[0]]
+            self.media_size_var.set(item.size)
+            self.set_media_crop_controls(self.crop_from_dict(item.crop))
+        elif not indices:
+            self.set_media_crop_controls(CropSettings())
+        self.update_media_preview()
+
+    def on_media_crop_changed(self):
+        if getattr(self, "loading_media_crop", False):
+            return
+        indices = self.selected_media_indices()
+        crop = asdict(self.media_crop())
+        for index in indices:
+            self.media_items[index].crop = crop.copy()
+        self.update_media_preview()
+
+    def refresh_media_items(self, preserve_selection: list[int] | None = None):
+        if preserve_selection is None:
+            preserve_selection = self.selected_media_indices()
+        self.media_tree.delete(*self.media_tree.get_children())
+        for index, item in enumerate(self.media_items):
+            format_label = media_format_label(Path(item.media_path)) if item.media_path else "Name"
+            art_label = item.source_kind or (
+                Path(item.image_path).name if item.image_path else "No art"
+            )
+            self.media_tree.insert(
+                "", "end", iid=str(index),
+                values=(item.new_code, format_label, item.size, art_label),
+            )
+        valid_selection = [str(index) for index in preserve_selection if 0 <= index < len(self.media_items)]
+        if valid_selection:
+            self.media_tree.selection_set(valid_selection)
+            self.media_tree.focus(valid_selection[0])
+            self.media_tree.see(valid_selection[0])
+        if hasattr(self, "media_scroll_sync"):
+            self.media_scroll_sync()
+        self.on_media_selection_changed()
+
+    def apply_media_size_to_selection(self):
+        indices = self.selected_media_indices()
+        new_size = self.media_size_var.get()
+        seen = set()
+        for index, item in enumerate(self.media_items):
+            size = new_size if index in indices else item.size
+            key = (item.new_code.casefold(), size, item.relative_path.casefold())
+            if key in seen:
+                messagebox.showwarning(APP_NAME, "That change would create a duplicate media name and size.")
+                return
+            seen.add(key)
+        for index in indices:
+            self.media_items[index].size = new_size
+            self.media_items[index].crop = None
+        self.set_media_crop_controls(CropSettings())
+        if indices:
+            self.refresh_media_items(indices)
+        else:
+            self.update_media_preview()
+
+    def set_media_image(self):
+        indices = self.selected_media_indices()
+        if not indices:
+            messagebox.showinfo(APP_NAME, "Select one or more entries first.")
+            return
+        path = filedialog.askopenfilename(filetypes=[("Images", "*.png *.jpg *.jpeg *.bmp *.webp"), ("All files", "*.*")])
+        if not path:
+            return
+        for index in indices:
+            self.media_items[index].image_path = path
+            self.media_items[index].source_kind = "Manual"
+            self.media_items[index].crop = None
+        self.set_media_crop_controls(CropSettings())
+        self.refresh_media_items(indices)
+        self.save_settings()
+
+    def remove_media_items(self):
+        indices = set(self.selected_media_indices())
+        if not indices:
+            return
+        self.media_items = [item for index, item in enumerate(self.media_items) if index not in indices]
+        next_index = min(indices) if self.media_items else -1
+        self.refresh_media_items([min(next_index, len(self.media_items) - 1)] if next_index >= 0 else [])
+        self.save_settings()
+
+    def clear_all_media_items(self):
+        self.media_items.clear()
+        self.refresh_media_items([])
+        self.save_settings()
+
+    def on_media_output_layout_changed(self):
+        self.update_media_preview()
+        self.save_settings()
+
+    def apply_media_code(self):
+        indices = self.selected_media_indices()
+        if len(indices) != 1:
+            messagebox.showinfo(APP_NAME, "Select one entry to edit its name.")
+            return
+        try:
+            code = validate_custom_art_name(self.media_code_var.get())
+        except ValueError as exc:
+            messagebox.showwarning(APP_NAME, str(exc))
+            return
+        item = self.media_items[indices[0]]
+        if self.media_output_layout_var.get() == "Mirrored" and item.relative_path:
+            messagebox.showinfo(
+                APP_NAME,
+                "Mirrored artwork always uses the media file's actual filename and relative folder. "
+                "Rename the media file and scan again to change its path. The custom name applies to Custom artwork.",
+            )
+            return
+        size = item.size
+        used = {
+            (other.new_code.casefold(), other.size)
+            for index, other in enumerate(self.media_items)
+            if index != indices[0]
+            and (
+                self.media_output_layout_var.get() == "Custom"
+                or not other.relative_path
+            )
+        }
+        if (code.casefold(), size) in used:
+            messagebox.showwarning(APP_NAME, "That name and size is already used by another media entry.")
+            return
+        self.media_items[indices[0]].new_code = code
+        self.refresh_media_items(indices)
+        self.save_settings()
+
+    def update_media_preview(self):
+        if not hasattr(self, "media_preview_label"):
+            return
+        indices = self.selected_media_indices()
+        if not indices:
+            self.media_preview_label.configure(image="", text="Select an entry to preview its image.", width=42, height=2)
+            self.media_preview_photo = None
+            self.media_preview_info.configure(text="Select an entry to preview its image.")
+            return
+        item = self.media_items[indices[0]]
+        if hasattr(self, "media_code_var"):
+            self.media_code_var.set(item.new_code)
+        crop = self.crop_from_dict(item.crop)
+        if not item.image_path:
+            self.media_preview_label.configure(image="", text=f"{item.new_code}.bmp — no image set", width=42, height=2)
+            self.media_preview_photo = None
+            self.media_preview_info.configure(text=f"{item.new_code}.bmp — no image set")
+            return
+        try:
+            w, h, folder_name = self.size_details(item.size)
+            with _suppress_decompression_bomb_warning(), Image.open(item.image_path) as image:
+                thumb = self._media_render_thumb(image, (w, h), crop)
+            preview = thumb.resize((w * 3, h * 3), Image.Resampling.NEAREST)
+            self.media_preview_photo = ImageTk.PhotoImage(preview)
+            # Image and label at the same 3x size, like the GBA Pack preview,
+            # so the preview exactly fits its window with no dark border.
+            self.media_preview_label.configure(image=self.media_preview_photo, text="", width=w * 3, height=h * 3)
+            if self.media_output_layout_var.get() == "Mirrored" and item.relative_path:
+                target = mirrored_thumbnail_path(Path(folder_name), item.relative_path)
+                target_text = target.as_posix()
+            else:
+                target_text = f"{folder_name}/CUSTOM/{item.new_code}.bmp"
+            detail = f"{target_text} ({item.size})"
+            if item.source_kind:
+                detail += f" — {item.source_kind}"
+            tags = " / ".join(part for part in (item.artist, item.album) if part)
+            if tags:
+                detail += f" — {tags}"
+            self.media_preview_info.configure(text=detail)
+        except (OSError, ValueError) as exc:
+            self.media_preview_info.configure(text=f"Could not preview image: {exc}")
+
+    def build_media_output(self):
+        if self.media_build_running:
+            return
+        selected_items = list(enumerate(self.media_items))
+        if not selected_items:
+            messagebox.showinfo(APP_NAME, "Add media artwork entries first.")
+            return
+        missing = [
+            item.new_code
+            for _index, item in selected_items
+            if not item.image_path or not Path(item.image_path).is_file()
+        ]
+        if missing:
+            messagebox.showwarning(APP_NAME, "Set an image for each entry before building the art pack.")
+            return
+
+        layout = self.media_output_layout_var.get()
+        mirror_entries: dict[int, str] = {}
+        custom_entries: dict[str, set[str]] = {"80x80": set(), "120x80": set()}
+        destinations: dict[tuple[str, str], str] = {}
+        tasks = []
+        try:
+            for index, item in selected_items:
+                relative = item.relative_path.replace("\\", "/") if layout == "Mirrored" else ""
+                if relative:
+                    mirror_entries[index] = relative
+                else:
+                    custom_entries[item.size].add(item.new_code.casefold())
+
+            custom_overflow = custom_output_manifest_overflow(custom_entries)
+            if custom_overflow:
+                details = "\n".join(
+                    f"{size}: {count} files (maximum 256)"
+                    for size, count in sorted(custom_overflow.items())
+                )
+                messagebox.showwarning(
+                    APP_NAME,
+                    "Custom output exceeds the kernel's 256-file limit for a size:\n\n"
+                    f"{details}\n\n"
+                    "Use Mirrored output for scanned media, or reduce the number of Custom entries. "
+                    "Extension-default files count toward the CUSTOM folder scan limit.",
+                )
+                return
+
+            for index, item in selected_items:
+                _w, _h, folder_name = self.size_details(item.size)
+                if index in mirror_entries:
+                    relative_target = mirrored_thumbnail_path(Path(folder_name), mirror_entries[index])
+                else:
+                    relative_target = output_path_for_custom_name(Path(folder_name), item.new_code)
+                identity = (item.size, str(relative_target).casefold())
+                if identity in destinations:
+                    messagebox.showwarning(
+                        APP_NAME,
+                        "Two entries would write to the same artwork filename:\n\n"
+                        f"{destinations[identity]}\n{item.new_code}\n\n"
+                        "Use mirrored folders or remove/rename the duplicate entry before building.",
+                    )
+                    return
+                destinations[identity] = item.new_code
+                w, h, _folder = self.size_details(item.size)
+                tasks.append(
+                    {
+                        "image_path": str(item.image_path),
+                        "name": validate_custom_art_name(item.new_code),
+                        "size": item.size,
+                        "width": w,
+                        "height": h,
+                        "target_relative": relative_target.as_posix(),
+                        "crop": asdict(self.crop_from_dict(item.crop)),
+                        "mirrored": index in mirror_entries,
+                    }
+                )
+        except Exception as exc:
+            messagebox.showwarning(APP_NAME, str(exc))
+            return
+
+        self.media_build_running = True
+        self.build_media_art_button.configure(state="disabled")
+        self.media_art_progress_window = OperationProgressWindow(
+            self,
+            "Build Media Art Pack",
+            f"Preparing to build {len(tasks):,} thumbnail(s)...",
+        )
+
+        def worker():
+            run_dir = None
+            made_mirrored = 0
+            made_custom = 0
+            failed: list[str] = []
+            last_image_path: str | None = None
+            last_image = None
+            try:
+                run_dir = self.output_run_dir()
+                total = len(tasks)
+                for index, task in enumerate(tasks, start=1):
+                    self.queue_operation_progress(
+                        "media_art_progress_window",
+                        f"Building thumbnail {index:,} of {total:,}",
+                        index - 1,
+                        total,
+                        f"{task['name']}  →  {task['target_relative']}",
+                    )
+                    try:
+                        if last_image is not None and task["image_path"] == last_image_path:
+                            source_image = last_image
+                        else:
+                            with Image.open(task["image_path"]) as opened:
+                                opened.load()
+                                source_image = opened.copy()
+                            last_image = source_image
+                            last_image_path = task["image_path"]
+                        # _media_render_thumb keeps RGBA, so transparent artwork
+                        # (including transparent 120x80 side margins) reaches
+                        # write_ezflash_bmp with alpha intact and is marked
+                        # DST1 exactly like game artwork.
+                        thumb = self._media_render_thumb(
+                            source_image,
+                            (task["width"], task["height"]),
+                            CropSettings(**task["crop"]),
+                        )
+                        target = run_dir / Path(task["target_relative"])
+                        write_ezflash_bmp(thumb, target)
+                    except Exception as exc:
+                        failed.append(f"{task['name']}: {exc}")
+                        self.queue_operation_progress(
+                            "media_art_progress_window",
+                            f"Building thumbnail {index:,} of {total:,}",
+                            index,
+                            total,
+                            f"Failed {task['name']}: {exc}",
+                        )
+                        continue
+                    if task["mirrored"]:
+                        made_mirrored += 1
+                    else:
+                        made_custom += 1
+                    self.queue_operation_progress(
+                        "media_art_progress_window",
+                        f"Building thumbnail {index:,} of {total:,}",
+                        index,
+                        total,
+                        f"Created {task['name']}  →  {task['target_relative']}",
+                    )
+                self.after(
+                    0,
+                    lambda result_dir=run_dir, mirrored=made_mirrored, custom=made_custom, failed_count=len(failed), failed_details=list(failed): self.finish_media_output(
+                        result_dir, mirrored, custom, layout, None,
+                        failed_count=failed_count, failed_details=failed_details,
+                    ),
+                )
+            except Exception as exc:
+                self.after(
+                    0,
+                    lambda error=exc, result_dir=run_dir, mirrored=made_mirrored, custom=made_custom: self.finish_media_output(
+                        result_dir, mirrored, custom, layout, error
+                    ),
+                )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def finish_media_output(
+        self,
+        run_dir: Path | None,
+        made_mirrored: int,
+        made_custom: int,
+        layout: str,
+        error: Exception | None,
+        failed_count: int = 0,
+        failed_details: list[str] | None = None,
+    ):
+        self.close_operation_progress("media_art_progress_window")
+        self.media_build_running = False
+        if hasattr(self, "build_media_art_button"):
+            self.build_media_art_button.configure(state="normal")
+        if error is not None:
+            self.status_var.set("Media art pack build failed.")
+            partial = f"\n\nPartial output may be available at:\n{run_dir}" if run_dir else ""
+            messagebox.showwarning(APP_NAME, f"Could not build the media art pack:\n{error}{partial}")
+            return
+        self.status_var.set(f"Media art pack created: {run_dir}")
+        extra = (
+            f"\nMirrored files: {made_mirrored}; CUSTOM files: {made_custom}."
+            if layout == "Mirrored"
+            else "\nOutput layout: legacy CUSTOM."
+        )
+        if failed_count:
+            extra += f"\nFailed entries: {failed_count}."
+            for detail in (failed_details or [])[:5]:
+                extra += f"\n- {detail}"
+            if failed_details and len(failed_details) > 5:
+                extra += f"\n- …and {len(failed_details) - 5} more. The other artwork was still built."
+        messagebox.showinfo(APP_NAME, f"Media art pack created:\n{run_dir}{extra}")
 
     def update_preview(self):
         if not self.current_source_image:
@@ -7604,6 +8867,35 @@ class ThumbnailScraperApp(tk.Tk):
                     pass
             self.custom_roms = custom_loaded
             self.refresh_custom_roms()
+            media_loaded = []
+            media_data = data.get("media_art", [])
+            if not isinstance(media_data, list):
+                media_data = []
+            media_fields = set(MediaItem.__dataclass_fields__)
+            for item in media_data:
+                if not isinstance(item, dict):
+                    continue
+                item = {key: value for key, value in item.items() if key in media_fields}
+                item.setdefault("media_path", "")
+                item.setdefault("title", item.get("new_code", ""))
+                item.setdefault("new_code", item.get("title", ""))
+                item.setdefault("image_path", "")
+                item.setdefault("size", "80x80")
+                item.setdefault("relative_path", "")
+                item.setdefault("source_kind", "")
+                item.setdefault("artist", "")
+                item.setdefault("album", "")
+                try:
+                    item["new_code"] = validate_custom_art_name(item["new_code"])
+                    media_loaded.append(MediaItem(**item))
+                except (TypeError, ValueError):
+                    pass
+            self.media_items = media_loaded
+            saved_media_layout = data.get("media_output_layout")
+            if saved_media_layout in {"Mirrored", "Custom"} and getattr(self, "media_output_layout_var", None) is not None:
+                self.media_output_layout_var.set(saved_media_layout)
+            if hasattr(self, "media_tree"):
+                self.refresh_media_items()
             self.update_local_pack_label()
         except (OSError, ValueError, TypeError):
             pass
@@ -7635,8 +8927,32 @@ class ThumbnailScraperApp(tk.Tk):
             "exceptions": [asdict(item) for item in self.exceptions],
             "custom_art": [asdict(item) for item in self.custom_roms],
             "custom_output_layout": self.custom_output_layout_var.get(),
+            "media_art": [asdict(item) for item in getattr(self, "media_items", [])],
+            "media_output_layout": (
+                self.media_output_layout_var.get()
+                if getattr(self, "media_output_layout_var", None) is not None
+                else "Mirrored"
+            ),
         }
-        write_json_atomic(self.config_path, data)
+        try:
+            write_json_atomic(self.config_path, data)
+        except OSError as exc:
+            # Settings persistence is best-effort: never let a failed save
+            # (read-only folder, full disk) surface as a raw traceback.
+            try:
+                self.status_var.set(
+                    "Your settings list could not be saved, but the app keeps working. "
+                    "It may not be remembered when you reopen the app."
+                )
+                messagebox.showwarning(
+                    APP_NAME,
+                    "Your settings and lists could not be saved.\n\n"
+                    "The app will keep working for now, but these choices may not be remembered "
+                    f"when you reopen it.\n\n({exc})",
+                )
+            except Exception:
+                pass
+            return
         # Preserve provider metadata caches for ordinary UI preference changes.
         # Invalidate them only when the provider credentials actually change; the
         # region controls can be clicked frequently and must not force new requests.
