@@ -10,6 +10,7 @@ This repository contains DS Style Card Companion, a Windows desktop app for prep
 - Windows build recipe: `DS Style Thumbnail Scraper.spec` and `build.ps1`.
 - Requirements: `requirements.txt` (PyInstaller is installed by `build.ps1`).
 - Tests: `tests/`; run `python -m unittest discover -s tests -v` when the user asks to run tests or verify a change.
+- Native C port (`native/`): tabled by owner decision; the Python app remains the shipped product. See `native/PORT_STATUS.md` for architecture, verification state, known divergences, and remaining work before resuming it.
 - Release packaging: `.github/workflows/release.yml`. Pushing a `v*` tag builds the Windows executable on `windows-latest`, packages it with the source archive, and publishes the matching `CHANGELOG.md` section.
 - Latest published release: https://github.com/voluptuary/dsscc/releases/latest
 
