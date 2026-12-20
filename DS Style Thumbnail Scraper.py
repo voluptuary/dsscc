@@ -23,7 +23,7 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from PIL import Image, ImageTk
+from PIL import Image, ImageOps, ImageTk
 
 from ezflash_gba_full_library import load_gba_library
 from ezflash_gba_pack_converter import build_art_index, find_best_art, iter_art_files
@@ -92,7 +92,7 @@ from ezflash_gba_thumbs import (
 
 
 APP_NAME = "DS Style Card Companion"
-APP_VERSION = "2.0.11"
+APP_VERSION = "2.1.0"
 OUTPUT_FOLDER_NAME = "DS Style Card Companion Output"
 THUMBNAIL_PACKS_FOLDER_NAME = "Thumbnail Packs"
 CACHE_FOLDER_NAME = "DS Style Thumbnail Scraper Cache"
@@ -101,8 +101,11 @@ DEFAULT_SEARCH = "Mario Kart - Super Circuit"
 PREVIEW_RESULT_LIMIT = 64
 REGION_ORDER = ["USA", "Europe", "Japan", "Other"]
 CONTROL_PANEL_WIDTH = 270
+PREVIEW_PANEL_WIDTH = 360
 BUTTON_FONT = ("Segoe UI", 10)
-BUTTON_PADDING = (8, 5)
+# Vertical padding keeps controls level with the Treeview heading (see _style).
+BUTTON_PADDING = (8, 3)
+FIELD_PADDING = (8, 1)
 SEARCH_IGNORED_TITLE_TOKENS = {
     "the",
     "of",
@@ -1100,7 +1103,7 @@ class OperationProgressWindow:
         self._clock_after_id = None
         self.window = tk.Toplevel(parent)
         self.window.title(title)
-        self.window.configure(bg="#152235")
+        self.window.configure(bg="#1e1e23")
         self.window.transient(parent)
         self.window.resizable(False, False)
         self.window.protocol("WM_DELETE_WINDOW", lambda: None)
@@ -2978,6 +2981,7 @@ class ThumbnailScraperApp(tk.Tk):
         self.custom_output_layout_var = tk.StringVar(value="Mirrored")
         self.media_items: list[MediaItem] = []
         self.media_output_layout_var = tk.StringVar(value="Mirrored")
+        self.media_build_format_var = tk.StringVar(value="All")
         self.media_build_running = False
         self.media_scan_running = False
         self.media_art_progress_window = None
@@ -3142,48 +3146,48 @@ class ThumbnailScraperApp(tk.Tk):
             style.theme_use("clam")
         except tk.TclError:
             pass
-        base = "#0d1624"
-        surface = "#152235"
-        control = "#20314a"
+        base = "#131316"
+        surface = "#1e1e23"
+        control = "#3f2a6e"
         edge = surface
         self.configure(bg=base)
-        self.option_add("*TCombobox*Listbox.background", "#101a29")
-        self.option_add("*TCombobox*Listbox.foreground", "#edf4fb")
-        self.option_add("*TCombobox*Listbox.selectBackground", "#263e5d")
+        self.option_add("*TCombobox*Listbox.background", "#17171b")
+        self.option_add("*TCombobox*Listbox.foreground", "#ece8f4")
+        self.option_add("*TCombobox*Listbox.selectBackground", "#523890")
         self.option_add("*TCombobox*Listbox.selectForeground", "#ffffff")
         style.configure("TFrame", background=base)
         style.configure("Panel.TFrame", background=surface, relief="flat", borderwidth=0)
         style.configure("Title.TLabel", background=base, foreground="#ffffff", font=("Segoe UI", 20, "bold"))
-        style.configure("Sub.TLabel", background=base, foreground="#b8c7d8", font=("Segoe UI", 10))
-        style.configure("HeaderVersion.TLabel", background=base, foreground="#2c405f", font=("Segoe UI", 10))
-        style.configure("TLabel", background=surface, foreground="#f4f8fc", font=("Segoe UI", 10))
+        style.configure("Sub.TLabel", background=base, foreground="#b2a9c6", font=("Segoe UI", 10))
+        style.configure("HeaderVersion.TLabel", background=base, foreground="#5c5470", font=("Segoe UI", 10))
+        style.configure("TLabel", background=surface, foreground="#f4f1fa", font=("Segoe UI", 10))
         style.configure("Section.TLabel", background=surface, foreground="#ffffff", font=("Segoe UI", 12, "bold"))
-        style.configure("Muted.TLabel", background=surface, foreground="#aebfd2", font=("Segoe UI", 10))
+        style.configure("Muted.TLabel", background=surface, foreground="#a79fb8", font=("Segoe UI", 10))
         style.configure("SettingsSaved.TLabel", background=surface, foreground="#65d68a", font=("Segoe UI", 13, "bold"))
-        style.configure("TButton", background=control, foreground="#f4f8fc", borderwidth=0, focusthickness=0, focuscolor=control, relief="flat", font=BUTTON_FONT, padding=BUTTON_PADDING)
-        style.map("TButton", background=[("active", "#263a57"), ("pressed", "#1c2b41"), ("focus", control)], foreground=[("disabled", "#718196")], relief=[("pressed", "flat"), ("!pressed", "flat")])
-        style.configure("Accent.TButton", background="#2a5caa", foreground="#ffffff", borderwidth=0, focusthickness=0, focuscolor="#2a5caa", relief="flat", font=BUTTON_FONT, padding=BUTTON_PADDING)
-        style.map("Accent.TButton", background=[("active", "#3269bf"), ("pressed", "#244f94"), ("focus", "#2a5caa")], relief=[("pressed", "flat"), ("!pressed", "flat")])
+        style.configure("TButton", background=control, foreground="#f4f1fa", borderwidth=0, focusthickness=0, focuscolor=control, relief="flat", font=BUTTON_FONT, padding=BUTTON_PADDING)
+        style.map("TButton", background=[("active", "#4a3175"), ("pressed", "#2e1c52"), ("focus", control)], foreground=[("disabled", "#6d6579")], relief=[("pressed", "flat"), ("!pressed", "flat")])
+        style.configure("Accent.TButton", background="#5b3aa6", foreground="#ffffff", borderwidth=0, focusthickness=0, focuscolor="#5b3aa6", relief="flat", font=BUTTON_FONT, padding=BUTTON_PADDING)
+        style.map("Accent.TButton", background=[("active", "#6d48bf"), ("pressed", "#46288a"), ("focus", "#5b3aa6")], relief=[("pressed", "flat"), ("!pressed", "flat")])
         style.configure("TNotebook", background=base, borderwidth=0, tabmargins=(0, 0, 18, 0))
         style.configure("TNotebook", bordercolor=edge, lightcolor=edge, darkcolor=edge)
-        style.configure("TNotebook.Tab", background=base, foreground="#8fa1b5", borderwidth=1, focusthickness=0, focuscolor=surface, font=("Segoe UI", 10), padding=(14, 8))
+        style.configure("TNotebook.Tab", background=base, foreground="#948ba6", borderwidth=1, focusthickness=0, focuscolor=surface, font=("Segoe UI", 10), padding=(14, 8))
         style.configure("TNotebook.Tab", bordercolor=edge, lightcolor=edge, darkcolor=edge)
-        style.map("TNotebook.Tab", background=[("selected", surface), ("active", "#101c2d"), ("pressed", "#101c2d"), ("focus", base)], foreground=[("selected", "#ffffff"), ("active", "#c4d0dc")], bordercolor=[("selected", surface), ("active", surface), ("!selected", surface)], lightcolor=[("selected", surface), ("active", surface), ("!selected", surface)], darkcolor=[("selected", surface), ("active", surface), ("!selected", surface)], padding=[("selected", (14, 8)), ("active", (14, 8)), ("pressed", (14, 8))])
-        style.configure("TCombobox", fieldbackground="#101a29", background=control, foreground="#edf4fb", arrowcolor="#dce7f3", selectbackground="#101a29", selectforeground="#edf4fb", bordercolor=edge, lightcolor=edge, darkcolor=edge, insertcolor="#ffffff", borderwidth=0, font=BUTTON_FONT, padding=BUTTON_PADDING)
-        style.map("TCombobox", fieldbackground=[("readonly", "#101a29"), ("!disabled", "#101a29"), ("focus", "#101a29")], foreground=[("readonly", "#edf4fb"), ("!disabled", "#edf4fb"), ("focus", "#ffffff")], selectbackground=[("readonly", "#101a29"), ("focus", "#263e5d")], selectforeground=[("readonly", "#edf4fb"), ("focus", "#ffffff")], background=[("active", "#263a57"), ("pressed", "#1c2b41")], bordercolor=[("focus", edge), ("!focus", edge)])
-        style.configure("TEntry", fieldbackground="#101a29", foreground="#edf4fb", insertcolor="#ffffff", borderwidth=0, bordercolor=edge, lightcolor=edge, darkcolor=edge, font=BUTTON_FONT, padding=BUTTON_PADDING)
-        style.configure("TCheckbutton", background=surface, foreground="#f4f8fc", font=("Segoe UI", 10), focuscolor=surface)
+        style.map("TNotebook.Tab", background=[("selected", surface), ("active", "#1b1b20"), ("pressed", "#1b1b20"), ("focus", base)], foreground=[("selected", "#ffffff"), ("active", "#d0c7e2")], bordercolor=[("selected", surface), ("active", surface), ("!selected", surface)], lightcolor=[("selected", surface), ("active", surface), ("!selected", surface)], darkcolor=[("selected", surface), ("active", surface), ("!selected", surface)], padding=[("selected", (14, 8)), ("active", (14, 8)), ("pressed", (14, 8))])
+        style.configure("TCombobox", fieldbackground="#17171b", background=control, foreground="#ece8f4", arrowcolor="#d9d2e8", selectbackground="#17171b", selectforeground="#ece8f4", bordercolor=edge, lightcolor=edge, darkcolor=edge, insertcolor="#ffffff", borderwidth=0, font=BUTTON_FONT, padding=FIELD_PADDING)
+        style.map("TCombobox", fieldbackground=[("readonly", "#17171b"), ("!disabled", "#17171b"), ("focus", "#17171b")], foreground=[("readonly", "#ece8f4"), ("!disabled", "#ece8f4"), ("focus", "#ffffff")], selectbackground=[("readonly", "#17171b"), ("focus", "#523890")], selectforeground=[("readonly", "#ece8f4"), ("focus", "#ffffff")], background=[("active", "#4a3175"), ("pressed", "#2e1c52")], bordercolor=[("focus", edge), ("!focus", edge)])
+        style.configure("TEntry", fieldbackground="#17171b", foreground="#ece8f4", insertcolor="#ffffff", borderwidth=0, bordercolor=edge, lightcolor=edge, darkcolor=edge, font=BUTTON_FONT, padding=FIELD_PADDING)
+        style.configure("TCheckbutton", background=surface, foreground="#f4f1fa", font=("Segoe UI", 10), focuscolor=surface)
         style.map("TCheckbutton", background=[("active", surface), ("focus", surface)], foreground=[("active", "#ffffff")])
-        style.configure("Treeview", background="#101a29", foreground="#edf4fb", fieldbackground="#101a29", borderwidth=0, font=("Segoe UI", 10), rowheight=28)
-        style.map("Treeview", background=[("selected", "#263e5d")], foreground=[("selected", "#ffffff")])
+        style.configure("Treeview", background="#17171b", foreground="#ece8f4", fieldbackground="#17171b", borderwidth=0, font=("Segoe UI", 10), rowheight=28)
+        style.map("Treeview", background=[("selected", "#523890")], foreground=[("selected", "#ffffff")])
         style.layout("Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
         style.configure("Treeview.Heading", background=control, foreground="#ffffff", borderwidth=0, font=("Segoe UI", 10, "bold"))
         style.map("Treeview.Heading", background=[("active", control), ("pressed", control), ("!active", control)], foreground=[("active", "#ffffff")])
-        style.configure("Vertical.TScrollbar", background="#20314a", troughcolor="#101a29", bordercolor="#152235", arrowcolor="#dce7f3", lightcolor="#20314a", darkcolor="#20314a", relief="flat", borderwidth=0)
-        style.configure("Horizontal.TScrollbar", background="#20314a", troughcolor="#101a29", bordercolor="#152235", arrowcolor="#dce7f3", lightcolor="#20314a", darkcolor="#20314a", relief="flat", borderwidth=0)
-        style.map("Vertical.TScrollbar", background=[("active", "#263a57"), ("pressed", "#1c2b41")])
-        style.map("Horizontal.TScrollbar", background=[("active", "#263a57"), ("pressed", "#1c2b41")])
-        style.configure("Horizontal.TProgressbar", background="#2a5caa", troughcolor="#101a29", bordercolor="#152235", lightcolor="#2a5caa", darkcolor="#2a5caa")
+        style.configure("Vertical.TScrollbar", background="#3f2a6e", troughcolor="#17171b", bordercolor="#1e1e23", arrowcolor="#d9d2e8", lightcolor="#3f2a6e", darkcolor="#3f2a6e", relief="flat", borderwidth=0)
+        style.configure("Horizontal.TScrollbar", background="#3f2a6e", troughcolor="#17171b", bordercolor="#1e1e23", arrowcolor="#d9d2e8", lightcolor="#3f2a6e", darkcolor="#3f2a6e", relief="flat", borderwidth=0)
+        style.map("Vertical.TScrollbar", background=[("active", "#4a3175"), ("pressed", "#2e1c52")])
+        style.map("Horizontal.TScrollbar", background=[("active", "#4a3175"), ("pressed", "#2e1c52")])
+        style.configure("Horizontal.TProgressbar", background="#5b3aa6", troughcolor="#17171b", bordercolor="#1e1e23", lightcolor="#5b3aa6", darkcolor="#5b3aa6")
 
 
     def _sync_tree_columns(self, tree: ttk.Treeview, widths: dict[str, float]):
@@ -3220,6 +3224,13 @@ class ThumbnailScraperApp(tk.Tk):
         self.gallery_canvas.itemconfigure(self.gallery_window, width=max(1, event.width))
         self._sync_gallery_scroll_area()
 
+    @staticmethod
+    def _sync_crop_scale_widths(scales, width):
+        """Match crop sliders to the Entry Preview box width, one row each."""
+        for scale in scales:
+            if int(scale.cget("length")) != width:
+                scale.configure(length=width)
+
     def _build_region_order_control(self, parent, scope: str = "build"):
         """Build one region-priority control with a tab-specific update policy."""
         frame = ttk.Frame(parent, style="Panel.TFrame")
@@ -3229,9 +3240,9 @@ class ThumbnailScraperApp(tk.Tk):
             height=4,
             width=16,
             exportselection=False,
-            bg="#101a29",
-            fg="#edf4fb",
-            selectbackground="#263e5d",
+            bg="#17171b",
+            fg="#ece8f4",
+            selectbackground="#523890",
             selectforeground="#ffffff",
             activestyle="none",
             relief="flat",
@@ -3265,15 +3276,20 @@ class ThumbnailScraperApp(tk.Tk):
         header.pack(fill="x")
         bundled_dir = Path(getattr(sys, "_MEIPASS", self.base_dir))
         logo_paths = [
+            self.base_dir / "chef.png",
+            bundled_dir / "chef.png",
             self.base_dir / "LogoBig.png",
             bundled_dir / "LogoBig.png",
         ]
         logo_path = next((path for path in logo_paths if path.exists()), None)
         if logo_path:
             try:
-                img = Image.open(logo_path).resize((210, 78), Image.Resampling.LANCZOS)
+                # chef.png is the compact square header mark; the legacy logo is wide.
+                max_size = (64, 64) if logo_path.name == "chef.png" else (210, 78)
+                with Image.open(logo_path) as source:
+                    img = ImageOps.contain(source, max_size, Image.Resampling.LANCZOS)
                 self.logo_photo = ImageTk.PhotoImage(img)
-                tk.Label(header, image=self.logo_photo, bg="#0d1624").pack(side="left", padx=(0, 16))
+                tk.Label(header, image=self.logo_photo, bg="#131316").pack(side="left", padx=(0, 16))
             except OSError:
                 pass
         title_box = ttk.Frame(header, style="TFrame")
@@ -3301,8 +3317,8 @@ class ThumbnailScraperApp(tk.Tk):
         notebook.add(self.custom_tab, text="Custom Pack")
         notebook.add(self.media_tab, text="Other Media")
         notebook.add(self.exceptions_tab, text="GBA Exceptions")
-        notebook.add(self.esv_sav_tab, text="ESV <-> SAV")
         notebook.add(self.image_converter_tab, text="Image Converter")
+        notebook.add(self.esv_sav_tab, text="ESV <-> SAV")
         notebook.add(self.settings_tab, text="Settings")
         notebook.bind("<<NotebookTabChanged>>", self.on_tab_changed)
         self._build_build_tab()
@@ -3313,6 +3329,8 @@ class ThumbnailScraperApp(tk.Tk):
         self._build_settings_tab()
         self._build_esv_sav_tab()
         self._build_image_converter_tab()
+        # Open on Custom Pack by default; the tab order itself is unchanged.
+        notebook.select(self.custom_tab)
 
         footer = ttk.Frame(self, style="TFrame", padding=(18, 0, 18, 10))
         footer.configure(height=34)
@@ -3362,11 +3380,11 @@ class ThumbnailScraperApp(tk.Tk):
 
     def _build_build_tab(self):
         left = ttk.Frame(self.build_tab, style="Panel.TFrame", width=CONTROL_PANEL_WIDTH)
-        left.pack(side="left", fill="y", padx=(0, 18))
+        left.pack(side="left", fill="y", padx=(0, 16))
         left.grid_propagate(False)
         left.columnconfigure(0, weight=1)
         left.rowconfigure(0, weight=1)
-        self.build_controls_canvas = tk.Canvas(left, bg="#152235", highlightthickness=0, bd=0)
+        self.build_controls_canvas = tk.Canvas(left, bg="#1e1e23", highlightthickness=0, bd=0)
         self.build_controls_canvas.grid(row=0, column=0, sticky="nsew")
         self.build_controls_scrollbar = ttk.Scrollbar(left, orient="vertical", command=self.build_controls_canvas.yview)
         self.build_controls_scrollbar.grid(row=0, column=1, sticky="ns", padx=(5, 2), pady=2)
@@ -3412,12 +3430,12 @@ class ThumbnailScraperApp(tk.Tk):
         self._build_region_order_control(controls, scope="build")
 
         middle = ttk.Frame(self.build_tab, style="Panel.TFrame")
-        middle.pack(side="left", fill="y", padx=(0, 18))
+        middle.pack(side="left", fill="y", padx=(0, 16))
         ttk.Label(middle, text="Preview", style="Section.TLabel").pack(anchor="w")
         self.build_preview_label = tk.Label(
             middle,
-            bg="#101a29",
-            fg="#aebfd2",
+            bg="#17171b",
+            fg="#a79fb8",
             text="Preview loads when you\nchange a pack option or\nclick Refresh Preview.",
             width=42,
             height=12,
@@ -3446,10 +3464,10 @@ class ThumbnailScraperApp(tk.Tk):
                 to=to,
                 resolution=0.05 if label == "Zoom" else 1,
                 orient="horizontal",
-                bg="#152235",
-                fg="#edf4fb",
-                troughcolor="#101a29",
-                activebackground="#263a57",
+                bg="#1e1e23",
+                fg="#ece8f4",
+                troughcolor="#17171b",
+                activebackground="#4a3175",
                 highlightthickness=0,
                 command=lambda _value: (
                     self.update_build_preview(),
@@ -3470,15 +3488,18 @@ class ThumbnailScraperApp(tk.Tk):
         self.build_output_label.pack(anchor="w", pady=(18, 0))
 
     def _build_preview_tab(self):
-        self.preview_tab.columnconfigure(1, weight=1)
+        # Match the GBA Pack column widths: fixed controls, content-sized
+        # preview, then the results pane takes the remaining space.
+        self.preview_tab.columnconfigure(1, weight=0, minsize=382)
+        self.preview_tab.columnconfigure(2, weight=1)
         self.preview_tab.rowconfigure(0, weight=1)
         controls_panel = ttk.Frame(self.preview_tab, style="Panel.TFrame", width=CONTROL_PANEL_WIDTH)
-        controls_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+        controls_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 16))
         controls_panel.grid_propagate(False)
         controls_panel.rowconfigure(0, weight=1)
         controls_panel.columnconfigure(0, weight=1)
         self.preview_controls_canvas = tk.Canvas(
-            controls_panel, bg="#152235", highlightthickness=0, bd=0,
+            controls_panel, bg="#1e1e23", highlightthickness=0, bd=0,
         )
         self.preview_controls_canvas.grid(row=0, column=0, sticky="nsew")
         self.preview_controls_scrollbar = ttk.Scrollbar(
@@ -3546,9 +3567,9 @@ class ThumbnailScraperApp(tk.Tk):
             controls,
             height=6,
             width=30,
-            bg="#101a29",
-            fg="#edf4fb",
-            selectbackground="#263e5d",
+            bg="#17171b",
+            fg="#ece8f4",
+            selectbackground="#523890",
             selectforeground="#ffffff",
             activestyle="none",
             relief="flat",
@@ -3557,7 +3578,7 @@ class ThumbnailScraperApp(tk.Tk):
         self.suggestion_box.bind("<<ListboxSelect>>", self.choose_suggestion)
         self.suggestion_box.bind("<Return>", self.choose_suggestion)
         self.search_button = ttk.Button(controls, text="Search Artwork", style="Accent.TButton", command=self.preview_search)
-        self.search_button.pack(fill="x")
+        self.search_button.pack(fill="x", pady=(4, 0))
         ttk.Label(controls, text="Artwork").pack(anchor="w", pady=(12, 4))
         ttk.Button(controls, text="Use Local Image…", command=self.choose_preview_local).pack(fill="x", pady=(4, 0))
         self.add_to_custom_button = ttk.Button(controls, text="Add to Custom Pack", command=self.add_preview_to_custom)
@@ -3566,9 +3587,9 @@ class ThumbnailScraperApp(tk.Tk):
         self.add_exception_button.pack(fill="x", pady=(4, 0))
 
         preview = ttk.Frame(self.preview_tab, style="Panel.TFrame")
-        preview.grid(row=0, column=1, sticky="nsew", padx=(0, 12))
+        preview.grid(row=0, column=1, sticky="nsew", padx=(0, 16))
         ttk.Label(preview, text="Preview", style="Section.TLabel").pack(anchor="w")
-        self.preview_label = tk.Label(preview, bg="#101a29", width=420, height=300)
+        self.preview_label = tk.Label(preview, bg="#17171b", width=42, height=300)
         self.preview_label.pack(pady=(12, 0), anchor="nw")
         self.preview_info = ttk.Label(preview, text="", style="Muted.TLabel")
         self.preview_info.pack(anchor="w", pady=(10, 0))
@@ -3580,19 +3601,19 @@ class ThumbnailScraperApp(tk.Tk):
             box.grid(row=0, column=col, sticky="ew", padx=(0, 14))
             crop_grid.columnconfigure(col, weight=1)
             ttk.Label(box, text=label).pack(anchor="w")
-            tk.Scale(box, variable=var, from_=from_, to=to, resolution=0.05 if label == "Zoom" else 1, orient="horizontal", bg="#152235", fg="#edf4fb", troughcolor="#101a29", activebackground="#263a57", highlightthickness=0, command=lambda _v: self.update_preview()).pack(fill="x")
+            tk.Scale(box, variable=var, from_=from_, to=to, resolution=0.05 if label == "Zoom" else 1, orient="horizontal", bg="#1e1e23", fg="#ece8f4", troughcolor="#17171b", activebackground="#4a3175", highlightthickness=0, command=lambda _v: self.update_preview()).pack(fill="x")
         self.preview_loading = ttk.Progressbar(preview, mode="indeterminate", length=240)
         self.preview_loading.pack(anchor="w", pady=(10, 0))
         self.preview_loading.pack_forget()
         results = ttk.Frame(self.preview_tab, style="Panel.TFrame", width=320)
-        results.grid(row=0, column=2, sticky="nsw")
+        results.grid(row=0, column=2, sticky="nsew")
         results.grid_propagate(False)
         ttk.Label(results, text="Search Results", style="Section.TLabel").pack(anchor="w")
-        gallery_box = tk.Frame(results, bg="#152235", highlightthickness=0, bd=0)
+        gallery_box = tk.Frame(results, bg="#1e1e23", highlightthickness=0, bd=0)
         gallery_box.pack(fill="both", expand=True, anchor="w", pady=(12, 0))
         gallery_box.rowconfigure(0, weight=1)
         gallery_box.columnconfigure(0, weight=1)
-        self.gallery_canvas = tk.Canvas(gallery_box, bg="#152235", highlightthickness=0, bd=0)
+        self.gallery_canvas = tk.Canvas(gallery_box, bg="#1e1e23", highlightthickness=0, bd=0)
         self.gallery_frame = ttk.Frame(self.gallery_canvas, style="Panel.TFrame")
         self.gallery_window = self.gallery_canvas.create_window((0, 0), window=self.gallery_frame, anchor="nw")
         self.gallery_ybar = ttk.Scrollbar(gallery_box, orient="vertical", command=self.gallery_canvas.yview)
@@ -3675,11 +3696,11 @@ class ThumbnailScraperApp(tk.Tk):
         body.grid(row=2, column=0, sticky="nsew")
         body.columnconfigure(0, weight=1, minsize=470)
         body.columnconfigure(1, weight=0, minsize=175)
-        body.columnconfigure(2, weight=0, minsize=340)
+        body.columnconfigure(2, weight=0, minsize=PREVIEW_PANEL_WIDTH)
         body.rowconfigure(0, weight=1)
 
         list_area = ttk.Frame(body, style="Panel.TFrame")
-        list_area.grid(row=0, column=0, sticky="nsew", padx=(0, 24))
+        list_area.grid(row=0, column=0, sticky="nsew", padx=(0, 16))
         list_area.rowconfigure(0, weight=1)
         list_area.columnconfigure(0, weight=1)
         self.custom_tree = ttk.Treeview(list_area, columns=("name", "source", "size", "image"), show="headings", height=11, selectmode="extended")
@@ -3701,7 +3722,7 @@ class ThumbnailScraperApp(tk.Tk):
         self.custom_tree.bind("<MouseWheel>", scroll_custom_tree)
 
         actions = ttk.Frame(body, style="Panel.TFrame")
-        actions.grid(row=0, column=1, sticky="n", padx=(0, 24))
+        actions.grid(row=0, column=1, sticky="n", padx=(0, 16))
         self.scan_sd_button = ttk.Button(actions, text="Scan SD Card…", style="Accent.TButton", command=self.scan_sd_card)
         self.scan_sd_button.pack(anchor="w", fill="x", pady=(0, 12))
         ttk.Button(actions, text="Add ROMs…", command=self.add_custom_roms).pack(anchor="w", fill="x", pady=(0, 8))
@@ -3738,18 +3759,44 @@ class ThumbnailScraperApp(tk.Tk):
         right.grid(row=0, column=2, sticky="nw")
         right.columnconfigure(0, weight=1)
         ttk.Label(right, text="Entry Preview", style="Section.TLabel").pack(anchor="w")
-        self.custom_preview_label = tk.Label(right, bg="#101a29", width=300, height=210)
-        self.custom_preview_label.pack_propagate(False)
+        self.custom_preview_label = tk.Label(
+            right,
+            bg="#17171b",
+            fg="#a79fb8",
+            text="Select an entry to preview its image.",
+            # Text-mode sizes are characters/lines (like the Other Media
+            # preview placeholder); image-mode sizes set later are pixels.
+            width=42,
+            height=2,
+            font=("Segoe UI", 10),
+        )
         self.custom_preview_label.pack(anchor="w", pady=(8, 6))
-        self.custom_preview_info = ttk.Label(right, text="Select an entry to preview its image.", style="Muted.TLabel", wraplength=340)
+        self.custom_preview_info = ttk.Label(right, text="Select an entry to preview its image.", style="Muted.TLabel", wraplength=PREVIEW_PANEL_WIDTH)
         self.custom_preview_info.pack(anchor="w")
         crop_row = ttk.Frame(right, style="Panel.TFrame")
         crop_row.pack(anchor="w", pady=(12, 0))
-        for label, var, from_, to in (("Zoom", self.custom_zoom_var, 1.0, 3.0), ("Move X", self.custom_crop_x_var, -100, 100), ("Move Y", self.custom_crop_y_var, -100, 100)):
-            control = ttk.Frame(crop_row, style="Panel.TFrame")
-            control.pack(side="left", padx=(0, 10))
-            ttk.Label(control, text=label).pack(anchor="w")
-            tk.Scale(control, variable=var, from_=from_, to=to, resolution=0.05 if label == "Zoom" else 1, orient="horizontal", length=120, bg="#152235", fg="#edf4fb", troughcolor="#101a29", activebackground="#263a57", highlightthickness=0, command=lambda _v: self.on_custom_crop_changed()).pack(anchor="w")
+        self.custom_crop_scales = []
+
+        def add_custom_scale(label, var, from_, to):
+            row = ttk.Frame(crop_row, style="Panel.TFrame")
+            row.pack(anchor="w", pady=(0, 6))
+            ttk.Label(row, text=label).pack(anchor="w")
+            scale = tk.Scale(row, variable=var, from_=from_, to=to, resolution=0.05 if label == "Zoom" else 1, orient="horizontal", length=PREVIEW_PANEL_WIDTH, bg="#1e1e23", fg="#ece8f4", troughcolor="#17171b", activebackground="#4a3175", highlightthickness=0, command=lambda _v: self.on_custom_crop_changed())
+            scale.pack(anchor="w")
+            self.custom_crop_scales.append(scale)
+
+        for label, var, from_, to in (
+            ("Move X", self.custom_crop_x_var, -100, 100),
+            ("Move Y", self.custom_crop_y_var, -100, 100),
+            ("Zoom", self.custom_zoom_var, 1.0, 3.0),
+        ):
+            add_custom_scale(label, var, from_, to)
+        # Keep every slider exactly as wide as the Entry Preview box.
+        self.custom_preview_label.bind(
+            "<Configure>",
+            lambda event: self._sync_crop_scale_widths(self.custom_crop_scales, event.width),
+            add="+",
+        )
 
         custom_footer = ttk.Frame(self.custom_tab, style="Panel.TFrame")
         custom_footer.grid(row=3, column=0, sticky="ew", pady=(12, 0))
@@ -3777,10 +3824,8 @@ class ThumbnailScraperApp(tk.Tk):
         self.media_description_label = ttk.Label(
             self.media_tab,
             text=(
-                "Find artwork for media files (audio, video, images and documents) on your SD card. "
-                "Artwork is matched from your local pack first, then from embedded tags/pictures "
-                "(for example MP3 ID3 album art). Videos use a representative frame when ffmpeg is available (or generated artwork otherwise). At 120x80 title size, narrower artwork such as square album covers is centred with transparent sides instead of being cropped. The SYSTEM folder is never scanned. "
-                "'Mirrored' preserves full media library paths; 'Custom' uses a single folder with a 255 total file limit."
+                "Find artwork for media files on your SD card, "
+                "matched from your local pack first and then from embedded tags/pictures such as MP3 album art."
             ),
             style="Muted.TLabel",
             wraplength=1000,
@@ -3792,11 +3837,11 @@ class ThumbnailScraperApp(tk.Tk):
         body.grid(row=2, column=0, sticky="nsew")
         body.columnconfigure(0, weight=1, minsize=470)
         body.columnconfigure(1, weight=0, minsize=175)
-        body.columnconfigure(2, weight=0, minsize=340)
+        body.columnconfigure(2, weight=0, minsize=PREVIEW_PANEL_WIDTH)
         body.rowconfigure(0, weight=1)
 
         list_area = ttk.Frame(body, style="Panel.TFrame")
-        list_area.grid(row=0, column=0, sticky="nsew", padx=(0, 24))
+        list_area.grid(row=0, column=0, sticky="nsew", padx=(0, 16))
         list_area.rowconfigure(0, weight=1)
         list_area.columnconfigure(0, weight=1)
         self.media_tree = ttk.Treeview(list_area, columns=("name", "format", "size", "art"), show="headings", height=11, selectmode="extended")
@@ -3820,8 +3865,8 @@ class ThumbnailScraperApp(tk.Tk):
         self.media_tree.bind("<MouseWheel>", scroll_media_tree)
 
         actions = ttk.Frame(body, style="Panel.TFrame")
-        actions.grid(row=0, column=1, sticky="n", padx=(0, 24))
-        self.scan_media_button = ttk.Button(actions, text="Scan Media Card…", style="Accent.TButton", command=self.scan_media_card)
+        actions.grid(row=0, column=1, sticky="n", padx=(0, 16))
+        self.scan_media_button = ttk.Button(actions, text="Scan SD Card…", style="Accent.TButton", command=self.scan_media_card)
         self.scan_media_button.pack(anchor="w", fill="x", pady=(0, 12))
         ttk.Button(actions, text="Add Media Files…", command=self.add_media_files).pack(anchor="w", fill="x", pady=(0, 8))
         ttk.Button(actions, text="Add Name…", command=self.add_media_name).pack(anchor="w", fill="x", pady=(0, 8))
@@ -3859,8 +3904,8 @@ class ThumbnailScraperApp(tk.Tk):
         ttk.Label(right, text="Entry Preview", style="Section.TLabel").pack(anchor="w")
         self.media_preview_label = tk.Label(
             right,
-            bg="#101a29",
-            fg="#aebfd2",
+            bg="#17171b",
+            fg="#a79fb8",
             text="Select an entry to preview its image.",
             # Text-mode sizes are characters/lines (like the GBA Pack preview
             # placeholder); image-mode sizes set later are pixels. A large
@@ -3870,15 +3915,33 @@ class ThumbnailScraperApp(tk.Tk):
             font=("Segoe UI", 10),
         )
         self.media_preview_label.pack(anchor="w", pady=(8, 6))
-        self.media_preview_info = ttk.Label(right, text="Select an entry to preview its image.", style="Muted.TLabel", wraplength=340)
+        self.media_preview_info = ttk.Label(right, text="Select an entry to preview its image.", style="Muted.TLabel", wraplength=PREVIEW_PANEL_WIDTH)
         self.media_preview_info.pack(anchor="w")
         crop_row = ttk.Frame(right, style="Panel.TFrame")
         crop_row.pack(anchor="w", pady=(12, 0))
-        for label, var, from_, to in (("Zoom", self.media_zoom_var, 1.0, 3.0), ("Move X", self.media_crop_x_var, -100, 100), ("Move Y", self.media_crop_y_var, -100, 100)):
-            control = ttk.Frame(crop_row, style="Panel.TFrame")
-            control.pack(side="left", padx=(0, 10))
-            ttk.Label(control, text=label).pack(anchor="w")
-            tk.Scale(control, variable=var, from_=from_, to=to, resolution=0.05 if label == "Zoom" else 1, orient="horizontal", length=120, bg="#152235", fg="#edf4fb", troughcolor="#101a29", activebackground="#263a57", highlightthickness=0, command=lambda _v: self.on_media_crop_changed()).pack(anchor="w")
+
+        self.media_crop_scales = []
+
+        def add_media_scale(label, var, from_, to):
+            row = ttk.Frame(crop_row, style="Panel.TFrame")
+            row.pack(anchor="w", pady=(0, 6))
+            ttk.Label(row, text=label).pack(anchor="w")
+            scale = tk.Scale(row, variable=var, from_=from_, to=to, resolution=0.05 if label == "Zoom" else 1, orient="horizontal", length=PREVIEW_PANEL_WIDTH, bg="#1e1e23", fg="#ece8f4", troughcolor="#17171b", activebackground="#4a3175", highlightthickness=0, command=lambda _v: self.on_media_crop_changed())
+            scale.pack(anchor="w")
+            self.media_crop_scales.append(scale)
+
+        for label, var, from_, to in (
+            ("Move X", self.media_crop_x_var, -100, 100),
+            ("Move Y", self.media_crop_y_var, -100, 100),
+            ("Zoom", self.media_zoom_var, 1.0, 3.0),
+        ):
+            add_media_scale(label, var, from_, to)
+        # Keep every slider exactly as wide as the Entry Preview box.
+        self.media_preview_label.bind(
+            "<Configure>",
+            lambda event: self._sync_crop_scale_widths(self.media_crop_scales, event.width),
+            add="+",
+        )
 
         media_footer = ttk.Frame(self.media_tab, style="Panel.TFrame")
         media_footer.grid(row=3, column=0, sticky="ew", pady=(12, 0))
@@ -3889,11 +3952,20 @@ class ThumbnailScraperApp(tk.Tk):
             command=self.build_media_output,
         )
         self.build_media_art_button.pack(side="left")
+        ttk.Label(media_footer, text="For").pack(side="left", padx=(8, 6))
+        self.media_build_format_combo = ttk.Combobox(
+            media_footer,
+            textvariable=self.media_build_format_var,
+            values=["All"],
+            state="readonly",
+            width=20,
+        )
+        self.media_build_format_combo.pack(side="left")
         ttk.Label(
             media_footer,
-            text="Artwork packs are written like Custom Pack packs (IMGS/IMGS2, Mirrored or CUSTOM). The SYSTEM folder is never scanned.",
+            text="Artwork packs are written like Custom Pack packs (IMGS/IMGS2, Mirrored or CUSTOM).",
             style="Muted.TLabel",
-        ).pack(side="left", padx=(8, 0))
+        ).pack(side="left", padx=(12, 0))
 
     def _sync_media_description_wrap(self, event):
         self.media_description_label.configure(wraplength=max(120, event.width - 40))
@@ -3903,7 +3975,7 @@ class ThumbnailScraperApp(tk.Tk):
 
     def _build_exceptions_tab(self):
         ttk.Label(self.exceptions_tab, text="Per-game Exceptions", style="Section.TLabel").pack(anchor="w")
-        tree_box = tk.Frame(self.exceptions_tab, bg="#152235", highlightthickness=0, bd=0)
+        tree_box = tk.Frame(self.exceptions_tab, bg="#1e1e23", highlightthickness=0, bd=0)
         tree_box.pack(fill="both", expand=True, anchor="w", pady=(12, 8))
         tree_box.rowconfigure(0, weight=1)
         tree_box.columnconfigure(0, weight=1)
@@ -3950,7 +4022,7 @@ class ThumbnailScraperApp(tk.Tk):
         )
         self.esv_scan_button.pack(side="left", padx=(8, 0))
 
-        tree_box = tk.Frame(self.esv_sav_tab, bg="#152235", highlightthickness=0, bd=0)
+        tree_box = tk.Frame(self.esv_sav_tab, bg="#1e1e23", highlightthickness=0, bd=0)
         tree_box.pack(fill="both", expand=True)
         tree_box.rowconfigure(0, weight=1)
         tree_box.columnconfigure(0, weight=1)
@@ -4052,7 +4124,7 @@ class ThumbnailScraperApp(tk.Tk):
         ):
             row = ttk.Frame(controls, style="Panel.TFrame")
             row.pack(fill="x")
-            ttk.Label(row, text=label, width=6).pack(side="left", anchor="w")
+            ttk.Label(row, text=label, width=8).pack(side="left", anchor="w")
             tk.Scale(
                 row,
                 variable=var,
@@ -4063,10 +4135,10 @@ class ThumbnailScraperApp(tk.Tk):
                 length=130,
                 width=10,
                 sliderlength=14,
-                bg="#152235",
-                fg="#edf4fb",
-                troughcolor="#101a29",
-                activebackground="#263a57",
+                bg="#1e1e23",
+                fg="#ece8f4",
+                troughcolor="#17171b",
+                activebackground="#4a3175",
                 highlightthickness=0,
                 borderwidth=0,
                 command=lambda _value: self.update_converter_preview(),
@@ -4088,8 +4160,8 @@ class ThumbnailScraperApp(tk.Tk):
         ttk.Label(preview, text="Preview", style="Section.TLabel").pack(anchor="w")
         self.converter_preview_label = tk.Label(
             preview,
-            bg="#101a29",
-            fg="#8fa1b5",
+            bg="#17171b",
+            fg="#948ba6",
             text="Import an image to begin.",
             width=240,
             height=160,
@@ -4587,7 +4659,7 @@ class ThumbnailScraperApp(tk.Tk):
 
     def _build_settings_tab(self):
         ttk.Label(self.settings_tab, text="Provider Credentials", style="Section.TLabel").grid(
-            row=0, column=0, columnspan=3, sticky="w"
+            row=0, column=0, columnspan=4, sticky="w"
         )
         fields = [
             ("Local pack folder", self.local_pack_var, "folder", False),
@@ -4602,42 +4674,41 @@ class ThumbnailScraperApp(tk.Tk):
         for field_index, (label, var, action, hidden) in enumerate(fields):
             row = field_index + 1 + (1 if field_index else 0)
             ttk.Label(self.settings_tab, text=label).grid(row=row, column=0, sticky="w", pady=6)
+            # One grid per element category keeps every row aligned: entry in
+            # column 1, Show/Browse in column 2, Test in column 3.
+            entry = ttk.Entry(
+                self.settings_tab, textvariable=var, width=54, show="*" if hidden else ""
+            )
+            entry.grid(row=row, column=1, sticky="w", padx=(10, 8))
             if action == "folder":
-                ttk.Entry(self.settings_tab, textvariable=var, width=54).grid(
-                    row=row, column=1, sticky="w", padx=(10, 8)
-                )
-                ttk.Button(self.settings_tab, text="Browse", command=self.choose_local_pack).grid(
-                    row=row, column=2, sticky="w"
-                )
+                ttk.Button(
+                    self.settings_tab, text="Browse", width=7, command=self.choose_local_pack
+                ).grid(row=row, column=2, sticky="w")
                 ttk.Checkbutton(
                     self.settings_tab,
                     text="Prefer local-pack matches over cached or online artwork",
                     variable=self.local_pack_priority_var,
                     command=self.save_settings,
-                ).grid(row=row + 1, column=1, columnspan=2, sticky="w", padx=(10, 8), pady=(0, 6))
+                ).grid(row=row + 1, column=1, columnspan=3, sticky="w", padx=(10, 8), pady=(0, 6))
             elif action in {"thegamesdb", "igdb_secret", "ss_dev_pass", "ss_pass"}:
-                controls = ttk.Frame(self.settings_tab, style="Panel.TFrame")
-                controls.grid(row=row, column=1, sticky="w", padx=(10, 8))
-                entry = ttk.Entry(controls, textvariable=var, width=38, show="*" if hidden else "")
-                entry.pack(side="left")
-                reveal = ttk.Button(controls, text="Show", width=7)
-                reveal.pack(side="left", padx=(6, 0))
+                reveal = ttk.Button(self.settings_tab, text="Show", width=7)
+                reveal.grid(row=row, column=2, sticky="w")
                 if action == "thegamesdb":
                     self.tgdb_key_entry = entry
                     self.tgdb_key_reveal_button = reveal
                     reveal.configure(command=self.toggle_tgdb_key_visibility)
                     self.tgdb_test_button = ttk.Button(
-                        self.settings_tab, text="Test Key", command=self.test_thegamesdb_key
+                        self.settings_tab, text="Test Key", width=17, command=self.test_thegamesdb_key
                     )
-                    self.tgdb_test_button.grid(row=row, column=2, sticky="w")
+                    self.tgdb_test_button.grid(row=row, column=3, sticky="w", padx=(8, 0))
                 elif action == "igdb_secret":
                     self.igdb_secret_entry = entry
                     self.igdb_secret_reveal_button = reveal
                     reveal.configure(command=self.toggle_igdb_secret_visibility)
                     self.igdb_test_button = ttk.Button(
-                        self.settings_tab, text="Test Credentials", command=self.test_igdb_credentials_gui
+                        self.settings_tab, text="Test Credentials", width=17, command=self.test_igdb_credentials_gui
                     )
-                    self.igdb_test_button.grid(row=row, column=2, sticky="w")
+                    self.igdb_test_button.grid(row=row, column=3, sticky="w", padx=(8, 0))
                 elif action == "ss_dev_pass":
                     self.ss_dev_pass_entry = entry
                     self.ss_dev_pass_reveal_button = reveal
@@ -4646,30 +4717,27 @@ class ThumbnailScraperApp(tk.Tk):
                     self.ss_pass_entry = entry
                     self.ss_pass_reveal_button = reveal
                     reveal.configure(command=self.toggle_ss_pass_visibility)
-            else:
-                ttk.Entry(self.settings_tab, textvariable=var, width=54, show="*" if hidden else "").grid(
-                    row=row, column=1, sticky="w", padx=(10, 8)
+            elif action == "screenscraper":
+                self.ss_test_button = ttk.Button(
+                    self.settings_tab, text="Test Credentials", width=17, command=self.test_screenscraper_credentials_gui
                 )
-                if action == "screenscraper":
-                    self.ss_test_button = ttk.Button(
-                        self.settings_tab, text="Test Credentials", command=self.test_screenscraper_credentials_gui
-                    )
-                    self.ss_test_button.grid(row=row, column=2, sticky="w")
+                self.ss_test_button.grid(row=row, column=3, sticky="w", padx=(8, 0))
 
         help_row = len(fields) + 2
         ttk.Label(
             self.settings_tab,
             text=(
-                "Fallback order: Libretro → TheGamesDB → ScreenScraper → IGDB. "
-                "IGDB uses your Twitch Client ID and Secret; the app handles access tokens. "
-                "ScreenScraper requires developer credentials. Account username and password are optional, but must be entered together. "
-                "Providers without valid credentials or a matching system are skipped."
+                "IGDB: free Twitch account, then register an app (Client ID + Secret). "
+                "TheGamesDB: API key from your account. "
+                "ScreenScraper: account login is optional; developer ID/password still required.\n"
+                "Fallback order: Libretro → TheGamesDB → ScreenScraper → IGDB."
             ),
             style="Muted.TLabel",
             wraplength=700,
-        ).grid(row=help_row, column=1, columnspan=2, sticky="w", pady=(8, 0), padx=(10, 8))
+            justify="left",
+        ).grid(row=help_row, column=1, columnspan=3, sticky="w", pady=(8, 0), padx=(10, 8))
         actions = ttk.Frame(self.settings_tab, style="Panel.TFrame")
-        actions.grid(row=help_row + 1, column=1, columnspan=2, sticky="w", pady=(16, 0), padx=(10, 8))
+        actions.grid(row=help_row + 1, column=1, columnspan=3, sticky="w", pady=(16, 0), padx=(10, 8))
         ttk.Button(
             actions,
             text="Get TheGamesDB API key",
@@ -4696,22 +4764,20 @@ class ThumbnailScraperApp(tk.Tk):
 
         ffmpeg_row = help_row + 2
         ttk.Label(
-            self.settings_tab, text="Other Media video frames (optional)", style="Section.TLabel"
-        ).grid(row=ffmpeg_row, column=0, columnspan=3, sticky="w", pady=(20, 6))
+            self.settings_tab, text="Other Media", style="Section.TLabel"
+        ).grid(row=ffmpeg_row, column=0, sticky="w", pady=(20, 6))
         ttk.Label(
             self.settings_tab,
             text=(
-                "ffmpeg is not included with the app. The Other Media tab uses it, when available, to take a representative "
-                "frame from videos that have no local-pack or embedded artwork. Without it, MJPEG and uncompressed AVI "
-                "videos still provide a frame, and other files use generated artwork instead.\n"
-                "To enable video frames: install ffmpeg, then either put ffmpeg.exe beside the app (in the app folder, or an "
-                "ffmpeg folder inside it) or add the folder containing ffmpeg.exe to your PATH, and restart the app."
+                "ffmpeg is optional and not bundled. Other Media uses it, when available, for video frames; "
+                "without it, MJPEG/AVI videos still work and other videos use generated artwork.\n"
+                "To enable it, put ffmpeg.exe beside the app or on your PATH, then restart."
             ),
             style="Muted.TLabel",
             wraplength=700,
-        ).grid(row=ffmpeg_row + 1, column=1, columnspan=2, sticky="w", padx=(10, 8))
+        ).grid(row=ffmpeg_row, column=1, columnspan=3, sticky="w", padx=(10, 8), pady=(20, 6))
         ffmpeg_actions = ttk.Frame(self.settings_tab, style="Panel.TFrame")
-        ffmpeg_actions.grid(row=ffmpeg_row + 2, column=1, columnspan=2, sticky="w", pady=(8, 0), padx=(10, 8))
+        ffmpeg_actions.grid(row=ffmpeg_row + 2, column=1, columnspan=3, sticky="w", pady=(8, 0), padx=(10, 8))
         ttk.Button(
             ffmpeg_actions,
             text="Get ffmpeg",
@@ -5568,13 +5634,13 @@ class ThumbnailScraperApp(tk.Tk):
                         photo = ImageTk.PhotoImage(thumb)
                         self._gallery_thumb_cache[cache_key] = photo
                     self.result_thumbs.append(photo)
-                    label = tk.Label(card, image=photo, bg="#101a29", cursor="hand2")
+                    label = tk.Label(card, image=photo, bg="#17171b", cursor="hand2")
                     label.pack()
                     label.bind("<Button-1>", lambda _event, selected=result: self.use_selected_result(selected))
                 except OSError:
                     continue
                 text = result.label[:20] + ("..." if len(result.label) > 20 else "")
-                tk.Label(card, text=text, bg="#152235", fg="#aebfd2", font=("Segoe UI", 8), wraplength=80).pack(fill="x")
+                tk.Label(card, text=text, bg="#1e1e23", fg="#a79fb8", font=("Segoe UI", 8), wraplength=80).pack(fill="x")
             row += (len(results) + columns - 1) // columns
         self.gallery_canvas.yview_moveto(0)
         self.after(20, self._sync_gallery_scroll_area)
@@ -5626,7 +5692,7 @@ class ThumbnailScraperApp(tk.Tk):
             return
         dialog = tk.Toplevel(self)
         dialog.title("Add to Custom Art")
-        dialog.configure(bg="#152235")
+        dialog.configure(bg="#1e1e23")
         dialog.transient(self)
         dialog.grab_set()
         dialog.resizable(False, False)
@@ -5707,7 +5773,7 @@ class ThumbnailScraperApp(tk.Tk):
         root = Path(selected)
         dialog = tk.Toplevel(self)
         dialog.title("Scan SD Card")
-        dialog.configure(bg="#152235")
+        dialog.configure(bg="#1e1e23")
         dialog.transient(self)
         dialog.grab_set()
         dialog.resizable(False, False)
@@ -6035,7 +6101,7 @@ class ThumbnailScraperApp(tk.Tk):
             try:
                 dialog = tk.Toplevel(self)
                 dialog.title("Artwork Image Unavailable")
-                dialog.configure(bg="#152235")
+                dialog.configure(bg="#1e1e23")
                 dialog.transient(self)
                 dialog.resizable(False, False)
                 dialog.columnconfigure(0, weight=1)
@@ -6908,7 +6974,7 @@ class ThumbnailScraperApp(tk.Tk):
 
         dialog = tk.Toplevel(self)
         dialog.title("SD Scan Results")
-        dialog.configure(bg="#152235")
+        dialog.configure(bg="#1e1e23")
         dialog.transient(self)
         dialog.geometry("620x360")
         dialog.minsize(520, 280)
@@ -6926,9 +6992,9 @@ class ThumbnailScraperApp(tk.Tk):
         )
         text_box = tk.Text(
             dialog,
-            bg="#101a29",
-            fg="#edf4fb",
-            insertbackground="#edf4fb",
+            bg="#17171b",
+            fg="#ece8f4",
+            insertbackground="#ece8f4",
             relief="flat",
             wrap="word",
             font=("Segoe UI", 9),
@@ -7006,7 +7072,7 @@ class ThumbnailScraperApp(tk.Tk):
     def add_custom_name(self):
         dialog = tk.Toplevel(self)
         dialog.title("Add Custom Art Name")
-        dialog.configure(bg="#152235")
+        dialog.configure(bg="#1e1e23")
         dialog.transient(self)
         dialog.grab_set()
         dialog.resizable(False, False)
@@ -7197,7 +7263,7 @@ class ThumbnailScraperApp(tk.Tk):
         indices = self.selected_custom_indices()
         if not indices:
             if hasattr(self, "custom_preview_info"):
-                self.custom_preview_label.configure(image="", width=300, height=210)
+                self.custom_preview_label.configure(image="", text="Select an entry to preview its image.", width=42, height=2)
                 self.custom_preview_photo = None
                 self.custom_preview_info.configure(text="Select an entry to preview its image.")
             return
@@ -7205,7 +7271,7 @@ class ThumbnailScraperApp(tk.Tk):
         self.custom_code_var.set(item.new_code)
         crop = self.crop_from_dict(item.crop)
         if not item.image_path:
-            self.custom_preview_label.configure(image="", width=300, height=210)
+            self.custom_preview_label.configure(image="", text=f"{item.new_code}.bmp — no image set", width=42, height=2)
             self.custom_preview_photo = None
             self.custom_preview_info.configure(text=f"{item.new_code}.bmp — no image set")
             return
@@ -7215,7 +7281,7 @@ class ThumbnailScraperApp(tk.Tk):
                 thumb = crop_image(image, (w, h), crop)
             preview = thumb.resize((w * 3, h * 3), Image.Resampling.NEAREST)
             self.custom_preview_photo = ImageTk.PhotoImage(preview)
-            self.custom_preview_label.configure(image=self.custom_preview_photo, width=w * 3, height=h * 3)
+            self.custom_preview_label.configure(image=self.custom_preview_photo, text="", width=w * 3, height=h * 3)
             folder_name = self.size_details(item.size)[2]
             layout = self.custom_output_layout_var.get()
             relative = self.custom_art_relative_path(item)
@@ -7654,7 +7720,7 @@ class ThumbnailScraperApp(tk.Tk):
 
     def media_art_for_path(
         self, path: Path, local_index=None, local_pack_path: Path | None = None,
-        local_token_index=None,
+        local_token_index=None, generate_art: bool = True,
     ) -> tuple[str, str, MediaMetadata]:
         """Resolve artwork for one media file.
 
@@ -7662,8 +7728,8 @@ class ThumbnailScraperApp(tk.Tk):
         embedded in the file's own tags, (3) the file itself when it is an
         image, (4) a representative video frame (ffmpeg when available, or
         a pure-Python AVI frame), (5) generated title-card artwork from the
-        file's metadata/filename. Returns (image_path, source_kind,
-        metadata). The local pack is read-only here.
+        file's metadata/filename when generate_art is true. Returns
+        (image_path, source_kind, metadata). The local pack is read-only here.
         """
         path = Path(path)
         metadata = read_media_metadata(path)
@@ -7701,14 +7767,15 @@ class ThumbnailScraperApp(tk.Tk):
                 cached = self._cache_media_picture(path, frame)
                 if cached is not None:
                     return str(cached), "Video Frame", metadata
-        try:
-            generated = generate_media_artwork(path, metadata)
-        except Exception:
-            generated = None
-        if generated:
-            cached = self._cache_media_picture(path, generated)
-            if cached is not None:
-                return str(cached), "Generated Art", metadata
+        if generate_art:
+            try:
+                generated = generate_media_artwork(path, metadata)
+            except Exception:
+                generated = None
+            if generated:
+                cached = self._cache_media_picture(path, generated)
+                if cached is not None:
+                    return str(cached), "Generated Art", metadata
         return "", "", metadata
 
     def _media_render_thumb(self, image: Image.Image, size: tuple[int, int], crop: CropSettings) -> Image.Image:
@@ -7741,13 +7808,53 @@ class ThumbnailScraperApp(tk.Tk):
                 "Choose the SD card root or the folder containing your media instead.",
             )
             return
-        self.start_media_scan(root)
+        dialog = tk.Toplevel(self)
+        dialog.title("Scan SD Card")
+        dialog.configure(bg="#1e1e23")
+        dialog.transient(self)
+        dialog.grab_set()
+        dialog.resizable(False, False)
+        dialog.columnconfigure(0, weight=1)
+        ttk.Label(dialog, text="Find artwork for media files on the SD card", style="Section.TLabel").grid(
+            row=0, column=0, columnspan=2, sticky="w", padx=18, pady=(18, 6)
+        )
+        ttk.Label(
+            dialog,
+            text=f"SD card: {root}\nThe SYSTEM folder is never scanned.",
+            style="Muted.TLabel",
+            wraplength=480,
+        ).grid(row=1, column=0, columnspan=2, sticky="w", padx=18, pady=(0, 14))
+        generate_art_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            dialog,
+            text="Generate artwork for media that cannot be matched or scraped",
+            variable=generate_art_var,
+        ).grid(row=2, column=0, columnspan=2, sticky="w", padx=18, pady=(0, 2))
+        ttk.Label(
+            dialog,
+            text=(
+                "Artwork sources are tried in order: local pack → embedded tags/pictures → "
+                "the media file itself (images) → a representative video frame → generated artwork. "
+                "Untick the option above to leave unmatched media without artwork."
+            ),
+            style="Muted.TLabel",
+            wraplength=480,
+        ).grid(row=3, column=0, columnspan=2, sticky="w", padx=18, pady=(0, 14))
+        buttons = ttk.Frame(dialog, style="Panel.TFrame")
+        buttons.grid(row=4, column=0, columnspan=2, sticky="e", padx=18, pady=(0, 18))
+
+        def begin():
+            dialog.destroy()
+            self.start_media_scan(root, generate_art=generate_art_var.get())
+
+        ttk.Button(buttons, text="Cancel", command=dialog.destroy).pack(side="right", padx=(8, 0))
+        ttk.Button(buttons, text="Scan", style="Accent.TButton", command=begin).pack(side="right")
 
     def _request_media_scan_cancel(self):
         vars(self)["_media_scan_cancel_requested"] = True
         self.status_var.set("Cancelling media scan after the current item…")
 
-    def start_media_scan(self, root: Path):
+    def start_media_scan(self, root: Path, generate_art: bool = True):
         if self.media_scan_running:
             return
         self.media_scan_running = True
@@ -7771,14 +7878,14 @@ class ThumbnailScraperApp(tk.Tk):
 
         def worker():
             try:
-                result = self._media_scan_worker(root, size, pack_path, report_progress)
+                result = self._media_scan_worker(root, size, pack_path, report_progress, generate_art=generate_art)
                 self.after(0, lambda: self.finish_media_scan(result))
             except Exception as exc:
                 self.after(0, lambda error=exc: self.fail_media_scan(error))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _media_scan_worker(self, root: Path, size: str, pack_path: Path | None, progress_callback=None):
+    def _media_scan_worker(self, root: Path, size: str, pack_path: Path | None, progress_callback=None, generate_art: bool = True):
         local_index = None
         local_token_index = None
         local_pack_error = ""
@@ -7829,7 +7936,7 @@ class ThumbnailScraperApp(tk.Tk):
             try:
                 image_path, source_kind, metadata = self.media_art_for_path(
                     path, local_index=local_index, local_pack_path=pack_path,
-                    local_token_index=local_token_index,
+                    local_token_index=local_token_index, generate_art=generate_art,
                 )
             except Exception:
                 # One unreadable file must not abort the whole scan.
@@ -7980,7 +8087,7 @@ class ThumbnailScraperApp(tk.Tk):
 
         dialog = tk.Toplevel(self)
         dialog.title("Media Scan Results")
-        dialog.configure(bg="#152235")
+        dialog.configure(bg="#1e1e23")
         dialog.transient(self)
         dialog.geometry("620x360")
         dialog.minsize(520, 280)
@@ -7998,9 +8105,9 @@ class ThumbnailScraperApp(tk.Tk):
         )
         text_box = tk.Text(
             dialog,
-            bg="#101a29",
-            fg="#edf4fb",
-            insertbackground="#edf4fb",
+            bg="#17171b",
+            fg="#ece8f4",
+            insertbackground="#ece8f4",
             relief="flat",
             wrap="word",
             font=("Segoe UI", 9),
@@ -8119,7 +8226,7 @@ class ThumbnailScraperApp(tk.Tk):
     def add_media_name(self):
         dialog = tk.Toplevel(self)
         dialog.title("Add Media Art Name")
-        dialog.configure(bg="#152235")
+        dialog.configure(bg="#1e1e23")
         dialog.transient(self)
         dialog.grab_set()
         dialog.resizable(False, False)
@@ -8219,6 +8326,15 @@ class ThumbnailScraperApp(tk.Tk):
                 "", "end", iid=str(index),
                 values=(item.new_code, format_label, item.size, art_label),
             )
+        if "media_build_format_combo" in vars(self):
+            formats = list(dict.fromkeys(
+                media_format_label(Path(item.media_path)) if item.media_path else "Name"
+                for item in self.media_items
+            ))
+            values = ["All", *formats]
+            self.media_build_format_combo.configure(values=values)
+            if self.media_build_format_var.get() not in values:
+                self.media_build_format_var.set("All")
         valid_selection = [str(index) for index in preserve_selection if 0 <= index < len(self.media_items)]
         if valid_selection:
             self.media_tree.selection_set(valid_selection)
@@ -8362,9 +8478,22 @@ class ThumbnailScraperApp(tk.Tk):
     def build_media_output(self):
         if self.media_build_running:
             return
-        selected_items = list(enumerate(self.media_items))
+        format_var = vars(self).get("media_build_format_var")
+        selected_format = format_var.get() if format_var is not None else "All"
+        selected_items = [
+            (index, item)
+            for index, item in enumerate(self.media_items)
+            if selected_format == "All" or (
+                media_format_label(Path(item.media_path)) if item.media_path else "Name"
+            ) == selected_format
+        ]
         if not selected_items:
-            messagebox.showinfo(APP_NAME, "Add media artwork entries first.")
+            message = (
+                "Add media artwork entries first."
+                if selected_format == "All"
+                else f"No media artwork entries were found for {selected_format}."
+            )
+            messagebox.showinfo(APP_NAME, message)
             return
         missing = [
             item.new_code

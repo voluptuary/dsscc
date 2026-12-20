@@ -222,7 +222,7 @@ never a broad glob — an early `rm -f wine_shot_*.png` deleted the saved
 The pixel check (`scripts/wine-pixel-check.py`) asserts, per size:
 
 - PhotoImage size == label's requested size (image exactly fits the label);
-- **zero** samples of the label background (`#101a29`) in the label interior
+- **zero** samples of the label background (`#17171b`) in the label interior
   (stepping 3 px past the widget frame) — i.e. no dark border ring;
 - interior corners/centre are the test image colour.
 

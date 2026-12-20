@@ -2,7 +2,7 @@
 
 For each captured size, verifies inside the Image Converter preview label:
   * requested label size == PhotoImage size (image exactly fits the label), and
-  * no samples of the label background colour (#101a29) in the interior
+  * no samples of the label background colour (#17171b) in the interior
     (past the widget frame) -- i.e. no dark border around the imported image,
     and the interior corners/centre are the test image colour.
 
@@ -20,7 +20,7 @@ from PIL import Image
 WORKDIR = Path(sys.argv[1] if len(sys.argv) > 1 else os.environ.get(
     "DSSCC_WINE_DIR", "/tmp/opencode/dsscc-wine-test"))
 APP_DIR = WORKDIR / "wineapp"
-DARK_BG = (0x10, 0x1A, 0x29)
+DARK_BG = (0x17, 0x17, 0x1B)
 TEST_RED = (220, 40, 40)
 
 

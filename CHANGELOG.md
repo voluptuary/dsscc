@@ -1,5 +1,15 @@
 # Changelog
 
+## v2.1.0 - Dark purple theme and layout refresh
+
+- Restyled the app with an almost-black dark gray theme, dark royal purple accents, and dark royal purple buttons.
+- Added `chef.png` as a 64x64 header logo, scaled to fit with its aspect ratio kept (falls back to `LogoBig.png` when absent).
+- Opened the app on the **Custom Pack** tab by default without changing the tab order.
+- Matched the Custom Pack Entry Preview panel to Other Media, put each Move X/Move Y/Zoom slider on its own row synced to the preview width, standardized column gaps to 16 px across tabs, and shortened the Other Media description.
+- Standardised every button, dropdown, and text entry to the height of the artwork table heading.
+- Moved the **Image Converter** tab next to **GBA Exceptions**, shortened the Image Converter crop sliders so they no longer clip their labels, and added a Scan SD Card options dialog with the artwork fallback stages and an opt-out for generated artwork.
+- Added a media-format selector to the Other Media build footer (All by default, like Custom Pack's system selector) and matched the Search tab's column widths to the GBA Pack tab.
+
 ## v2.0.11 - Other Media tab and preview fixes
 
 - Added an **Other Media** tab beside Custom Pack that scans an SD card for media files (never the SYSTEM folder), matches artwork from the local pack first and then from embedded tags/pictures such as MP3 ID3 album art, uses a representative video frame when ffmpeg is available and generated artwork otherwise, summarises scans in the same results dialog and report format as SD scans, and builds mirrored or CUSTOM art packs with transparency preserved.

@@ -325,6 +325,18 @@ class MediaMatchingTests(unittest.TestCase):
             self.assertEqual(kind, "Generated Art")
             self.assertTrue(Path(image_path).is_file())
 
+    def test_generated_art_can_be_disabled(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            app = media_app(base)
+            silent = base / "silent.mod"
+            silent.write_bytes(b"\x00" * 64)
+            image_path, kind, _meta = app.media_art_for_path(silent, generate_art=False)
+            self.assertEqual((image_path, kind), ("", ""))
+            result = app._media_scan_worker(base, "80x80", None, generate_art=False)
+            self.assertEqual([item.new_code for item in result["items"]], ["silent"])
+            self.assertEqual(result["items"][0].image_path, "")
+
 
 class MediaPreviewAndBuildTests(unittest.TestCase):
     def _preview_app(self, base, media_file, size):
@@ -426,6 +438,24 @@ class MediaPreviewAndBuildTests(unittest.TestCase):
             self.assertIsNotNone(bmp, f"build warnings: {warning.call_args}")
             self.assertIn("IMGS2", bmp.parts)
             self.assertEqual(bmp.read_bytes()[6:10], b"DST1")
+
+    def test_build_filters_by_media_format(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            app = media_app(base)
+            app.media_items = [
+                APP_MODULE.MediaItem(
+                    str(base / "song.mp3"), "song", "song",
+                    image_path=str(base / "song.png"), size="80x80",
+                    relative_path="Music/song.mp3", source_kind="Embedded Art",
+                )
+            ]
+            app.media_build_running = False
+            app.media_build_format_var = Value("Video")
+            with patch.object(APP_MODULE.messagebox, "showinfo") as info:
+                app.build_media_output()
+            info.assert_called_once()
+            self.assertIn("Video", info.call_args[0][1])
 
 
 class MediaHardeningTests(unittest.TestCase):
@@ -853,7 +883,7 @@ class MediaTabAndSettingsTests(unittest.TestCase):
 
     def test_settings_tab_has_ffmpeg_note(self):
         source = APP_PATH.read_text(encoding="utf-8")
-        self.assertIn('text="Other Media video frames (optional)"', source)
+        self.assertIn('text="Other Media"', source)
         self.assertIn("https://ffmpeg.org/download.html", source)
         self.assertIn("put ffmpeg.exe beside the app", source)
     def test_tab_added_between_custom_pack_and_exceptions(self):
