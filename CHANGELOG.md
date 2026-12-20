@@ -1,14 +1,13 @@
 # Changelog
 
-## v2.1.0 - Dark purple theme and layout refresh
+## v2.1.1 - Search preview alignment
 
-- Restyled the app with an almost-black dark gray theme, dark royal purple accents, and dark royal purple buttons.
-- Added `chef.png` as a 64x64 header logo, scaled to fit with its aspect ratio kept (falls back to `LogoBig.png` when absent).
+- Restyled the app with a new theme.
 - Opened the app on the **Custom Pack** tab by default without changing the tab order.
-- Matched the Custom Pack Entry Preview panel to Other Media, put each Move X/Move Y/Zoom slider on its own row synced to the preview width, standardized column gaps to 16 px across tabs, and shortened the Other Media description.
-- Standardised every button, dropdown, and text entry to the height of the artwork table heading.
-- Moved the **Image Converter** tab next to **GBA Exceptions**, shortened the Image Converter crop sliders so they no longer clip their labels, and added a Scan SD Card options dialog with the artwork fallback stages and an opt-out for generated artwork.
-- Added a media-format selector to the Other Media build footer (All by default, like Custom Pack's system selector) and matched the Search tab's column widths to the GBA Pack tab.
+- Standardised elements throughout the app to be less chaotic.
+- Added a Scan SD Card options dialog with the artwork fallback stages and an opt-out for generated artwork.
+- Added a media-format selector to the Other Media build footer (All by default, like Custom Pack's system selector)
+- Matched the Search tab preview column to the GBA Pack column.
 
 ## v2.0.11 - Other Media tab and preview fixes
 

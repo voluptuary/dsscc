@@ -92,7 +92,7 @@ from ezflash_gba_thumbs import (
 
 
 APP_NAME = "DS Style Card Companion"
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.1.1"
 OUTPUT_FOLDER_NAME = "DS Style Card Companion Output"
 THUMBNAIL_PACKS_FOLDER_NAME = "Thumbnail Packs"
 CACHE_FOLDER_NAME = "DS Style Thumbnail Scraper Cache"
@@ -3589,7 +3589,7 @@ class ThumbnailScraperApp(tk.Tk):
         preview = ttk.Frame(self.preview_tab, style="Panel.TFrame")
         preview.grid(row=0, column=1, sticky="nsew", padx=(0, 16))
         ttk.Label(preview, text="Preview", style="Section.TLabel").pack(anchor="w")
-        self.preview_label = tk.Label(preview, bg="#17171b", width=42, height=300)
+        self.preview_label = tk.Label(preview, bg="#17171b", width=42, height=12)
         self.preview_label.pack(pady=(12, 0), anchor="nw")
         self.preview_info = ttk.Label(preview, text="", style="Muted.TLabel")
         self.preview_info.pack(anchor="w", pady=(10, 0))
