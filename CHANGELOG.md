@@ -1,5 +1,17 @@
 # Changelog
 
+## v2.1.2 - Preview layout polish and Goomba rename
+
+- Standardised the GBA Pack and Search crop sliders: one row each, Move X/Move Y/Zoom order, widths synced to the preview box.
+- Removed the output-layout description from the Other Media footer.
+- Shrunk the header logo to a 64x64 `chef.png` and removed `LogoBig.png` to reduce the executable size.
+- Removed the redundant hint under the GBA Pack preview, renamed "Preview Crop" to "Crop", shared the preview help tip and identical center-column spacing with the Search tab, and arranged Game Regions as an evenly spaced 2x2 grid.
+- Made the Goomba save converter description more concise and added a one-line description to the GBA Exceptions tab.
+- Renamed the **GBA Exceptions** tab to **Exceptions**, moved it beside **Search**, and shortened its Search-tab button to "Add Exception".
+- Put **Refresh Preview** directly under the preview box on both the GBA Pack and Search tabs without moving the crop sliders, and kept its width matched to the preview box.
+- Renamed save-converter references from Jagoomba to Goomba.
+- Removed the Search tab's crop sliders and Refresh Preview button; the preview now says it loads when artwork is searched.
+
 ## v2.1.1 - Search preview alignment
 
 - Restyled the app with a new theme.
@@ -72,7 +84,7 @@ This build includes the v2.0.3 fixes and follow-up improvements.
 
 ### New fixes since v2.0.3
 
-- SAV → ESV conversion now sets Jagoomba Color to GB or GBC+SGB based on the matched ROM header.
+- SAV → ESV conversion now sets Goomba Color to GB or GBC+SGB based on the matched ROM header.
 
 ## v2.0.3 - RTC save compatibility
 
@@ -94,7 +106,7 @@ This build includes the v2.0.2 fixes and follow-up improvements.
 - **v1.10.14:** Added a clear refresh control for the SAVER listing, matched converter button colors, and named extracted saves after their source archive.
 - **v1.10.13:** Enabled the matching conversion button based on the selected file type and placed converted files beside their source.
 - **v1.10.12:** Added multi-file selection for conversion and the option to merge SAV files into one selected ESV archive.
-- **v1.10.11:** Added the ESV <-> SAV tab to extract Game Boy/Game Boy Color saves from Jagoomba archives and create or update archives from `.sav` files.
+- **v1.10.11:** Added the ESV <-> SAV tab to extract Game Boy/Game Boy Color saves from Goomba archives and create or update archives from `.sav` files.
 - **v1.10.10:** Expanded artwork search and SD-card scanning beyond GBA, with system-aware provider lookup and fallback, plus Custom Pack builds and mirrored output.
 - **v1.10.10:** Added selective transparency, recursive console-aware local-art matching, caching and retry controls, optional ROM hash matching, live progress, and artwork-selection improvements.
 
@@ -130,7 +142,7 @@ This build includes the v2.0.1 fixes and follow-up improvements.
 - **v1.10.14:** Added a clear refresh control for the SAVER listing, matched converter button colors, and named extracted saves after their source archive.
 - **v1.10.13:** Enabled the matching conversion button based on the selected file type and placed converted files beside their source.
 - **v1.10.12:** Added multi-file selection for conversion and the option to merge SAV files into one selected ESV archive.
-- **v1.10.11:** Added the ESV <-> SAV tab to extract Game Boy/Game Boy Color saves from Jagoomba archives and create or update archives from `.sav` files.
+- **v1.10.11:** Added the ESV <-> SAV tab to extract Game Boy/Game Boy Color saves from Goomba archives and create or update archives from `.sav` files.
 - **v1.10.10:** Expanded artwork search and SD-card scanning beyond GBA, with system-aware provider lookup and fallback, plus Custom Pack builds and mirrored output.
 - **v1.10.10:** Added selective transparency, recursive console-aware local-art matching, caching and retry controls, optional ROM hash matching, live progress, and artwork-selection improvements.
 
@@ -164,7 +176,7 @@ This build includes the v2.0.0 fixes and follow-up improvements.
 - **v1.10.14:** Added a clear refresh control for the SAVER listing, matched converter button colors, and named extracted saves after their source archive.
 - **v1.10.13:** Enabled the matching conversion button based on the selected file type and placed converted files beside their source.
 - **v1.10.12:** Added multi-file selection for conversion and the option to merge SAV files into one selected ESV archive.
-- **v1.10.11:** Added the ESV <-> SAV tab to extract Game Boy/Game Boy Color saves from Jagoomba archives and create or update archives from `.sav` files.
+- **v1.10.11:** Added the ESV <-> SAV tab to extract Game Boy/Game Boy Color saves from Goomba archives and create or update archives from `.sav` files.
 - **v1.10.10:** Expanded artwork search and SD-card scanning beyond GBA, with system-aware provider lookup and fallback, plus Custom Pack builds and mirrored output.
 - **v1.10.10:** Added selective transparency, recursive console-aware local-art matching, caching and retry controls, optional ROM hash matching, live progress, and artwork-selection improvements.
 
@@ -197,7 +209,7 @@ This build includes the v1.10.14 fixes and follow-up improvements.
 - **v1.10.14:** Added a clear refresh control for the SAVER listing, matched converter button colors, and named extracted saves after their source archive.
 - **v1.10.13:** Enabled the matching conversion button based on the selected file type and placed converted files beside their source.
 - **v1.10.12:** Added multi-file selection for conversion and the option to merge SAV files into one selected ESV archive.
-- **v1.10.11:** Added the ESV <-> SAV tab to extract Game Boy/Game Boy Color saves from Jagoomba archives and create or update archives from `.sav` files.
+- **v1.10.11:** Added the ESV <-> SAV tab to extract Game Boy/Game Boy Color saves from Goomba archives and create or update archives from `.sav` files.
 - **v1.10.10:** Expanded artwork search and SD-card scanning beyond GBA, with system-aware Libretro, TheGamesDB, ScreenScraper, and IGDB lookup and automatic fallback.
 - **v1.10.10:** Added Custom Pack builds for all systems or a selected system, with mirrored ROM-folder output under `IMGS`/`IMGS2`, flat `CUSTOM` output, and extension defaults.
 - **v1.10.10:** Added selective transparency markers for compatible DS Style kernels, recursive console-aware local artwork matching, and an option to prioritize read-only local packs.
@@ -232,7 +244,7 @@ This build includes the v1.10.13 fixes and follow-up improvements.
 - **v1.10.14:** Added a clear refresh control for the SAVER listing, matched converter button colors, and named extracted saves after their source archive.
 - **v1.10.13:** Enabled the matching conversion button based on the selected file type and placed converted files beside their source.
 - **v1.10.12:** Added multi-file selection for conversion and the option to merge SAV files into one selected ESV archive.
-- **v1.10.11:** Added the ESV <-> SAV tab to extract Game Boy/Game Boy Color saves from Jagoomba archives and create or update archives from `.sav` files.
+- **v1.10.11:** Added the ESV <-> SAV tab to extract Game Boy/Game Boy Color saves from Goomba archives and create or update archives from `.sav` files.
 - **v1.10.10:** Expanded artwork search and SD-card scanning beyond GBA, with system-aware Libretro, TheGamesDB, ScreenScraper, and IGDB lookup and automatic fallback.
 - **v1.10.10:** Added Custom Pack builds for all systems or a selected system, with mirrored ROM-folder output under `IMGS`/`IMGS2`, flat `CUSTOM` output, and extension defaults.
 - **v1.10.10:** Added selective transparency markers for compatible DS Style kernels, recursive console-aware local artwork matching, and an option to prioritize read-only local packs.
@@ -265,7 +277,7 @@ This build includes the v1.10.12 fixes and follow-up improvements.
 
 - **v1.10.13:** Enabled the matching conversion button based on the selected file type and placed converted files beside their source.
 - **v1.10.12:** Added multi-file selection for conversion and the option to merge SAV files into one selected ESV archive.
-- **v1.10.11:** Added the ESV <-> SAV tab to extract Game Boy/Game Boy Color saves from Jagoomba archives and create or update archives from `.sav` files.
+- **v1.10.11:** Added the ESV <-> SAV tab to extract Game Boy/Game Boy Color saves from Goomba archives and create or update archives from `.sav` files.
 - **v1.10.10:** Expanded artwork search and SD-card scanning beyond GBA, with system-aware Libretro, TheGamesDB, ScreenScraper, and IGDB lookup and automatic fallback.
 - **v1.10.10:** Added Custom Pack builds for all systems or a selected system, with mirrored ROM-folder output under `IMGS`/`IMGS2`, flat `CUSTOM` output, and extension defaults.
 - **v1.10.10:** Added selective transparency markers for compatible DS Style kernels, recursive console-aware local artwork matching, and an option to prioritize read-only local packs.
@@ -297,7 +309,7 @@ This build includes the v1.10.11 fixes and follow-up improvements.
 
 ### Features added through v1.10.11
 
-- **v1.10.11:** Added the ESV <-> SAV tab to extract Game Boy/Game Boy Color saves from Jagoomba archives and create or update archives from `.sav` files.
+- **v1.10.11:** Added the ESV <-> SAV tab to extract Game Boy/Game Boy Color saves from Goomba archives and create or update archives from `.sav` files.
 - **v1.10.10:** Expanded artwork search and SD-card scanning beyond GBA, with system-aware Libretro, TheGamesDB, ScreenScraper, and IGDB lookup and automatic fallback.
 - **v1.10.10:** Added Custom Pack builds for all systems or a selected system, with mirrored ROM-folder output under `IMGS`/`IMGS2`, flat `CUSTOM` output, and extension defaults.
 - **v1.10.10:** Added selective transparency markers for compatible DS Style kernels, recursive console-aware local artwork matching, and an option to prioritize read-only local packs; matching local images build directly without copying or modifying source files.
@@ -311,19 +323,19 @@ This build includes the v1.10.11 fixes and follow-up improvements.
 
 These changes and fixes were completed with the assistance of AI.
 
-## v1.10.11 - Jagoomba Color ESV/SAV conversion
+## v1.10.11 - Goomba Color ESV/SAV conversion
 
 Only v1.10.10 was published between the fork's creation and this release.
 
 ### New features in v1.10.11
 
-- Added the **ESV <-> SAV** tab to scan `SYSTEM/SAVER` for Jagoomba Color `.esv` archives and `.sav` files.
+- Added the **ESV <-> SAV** tab to scan `SYSTEM/SAVER` for Goomba Color `.esv` archives and `.sav` files.
 - Extracts every Game Boy/Game Boy Color save in an archive into a separate `Converted SAV` folder.
 - Builds or merges emulator-compatible ESV archives from `.sav` files matched to GB/GBC ROM titles and checksums on the SD card; the output name can be selected and defaults to the detected emulator plugin.
 
 ### Fixes in v1.10.11
 
-- Extracts the current unflushed SRAM bytes when a Jagoomba archive marks a save as active.
+- Extracts the current unflushed SRAM bytes when a Goomba archive marks a save as active.
 - Leaves existing extracted `.sav` files untouched, reports missing or ambiguous ROM matches, and validates save sizes before writing.
 - Merging into an existing ESV keeps its other game saves and savestates.
 

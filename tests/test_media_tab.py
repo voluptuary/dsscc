@@ -886,13 +886,15 @@ class MediaTabAndSettingsTests(unittest.TestCase):
         self.assertIn('text="Other Media"', source)
         self.assertIn("https://ffmpeg.org/download.html", source)
         self.assertIn("put ffmpeg.exe beside the app", source)
-    def test_tab_added_between_custom_pack_and_exceptions(self):
+    def test_tab_order_places_exceptions_after_search(self):
         source = APP_PATH.read_text(encoding="utf-8")
+        search_at = source.index('notebook.add(self.preview_tab, text="Search")')
+        exceptions_at = source.index('notebook.add(self.exceptions_tab, text="Exceptions")')
         custom_at = source.index('notebook.add(self.custom_tab, text="Custom Pack")')
         media_at = source.index('notebook.add(self.media_tab, text="Other Media")')
-        exceptions_at = source.index('notebook.add(self.exceptions_tab, text="GBA Exceptions")')
+        self.assertLess(search_at, exceptions_at)
+        self.assertLess(exceptions_at, custom_at)
         self.assertLess(custom_at, media_at)
-        self.assertLess(media_at, exceptions_at)
         self.assertIn("self._build_media_tab()", source)
 
     def test_media_items_round_trip_through_settings(self):

@@ -1,12 +1,11 @@
 # -*- mode: python ; coding: utf-8 -*-
-import os
 
 
 a = Analysis(
     ['DS Style Thumbnail Scraper.py'],
     pathex=[],
     binaries=[],
-    datas=[('LogoBig.png', '.'), ('LogoSquareThumbnailScraper.ico', '.')] + ([('chef.png', '.')] if os.path.exists('chef.png') else []),
+    datas=[('chef.png', '.'), ('LogoSquareThumbnailScraper.ico', '.')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

@@ -1640,7 +1640,7 @@ static int pick_save_file_esv(HWND owner, const char *initial_dir_utf8,
     HRESULT hr = CoCreateInstance(&CLSID_FileSaveDialog, NULL, CLSCTX_INPROC_SERVER,
                                   &IID_IFileSaveDialog, (void **)&dialog);
     if (FAILED(hr) || !dialog) return 0;
-    COMDLG_FILTERSPEC filters[] = {{L"Jagoomba Color saves", L"*.esv"}};
+    COMDLG_FILTERSPEC filters[] = {{L"Goomba Color saves", L"*.esv"}};
     dialog->lpVtbl->SetFileTypes(dialog, 1, filters);
     dialog->lpVtbl->SetFileTypeIndex(dialog, 1);
     dialog->lpVtbl->SetDefaultExtension(dialog, L"esv");
@@ -4331,8 +4331,8 @@ static void build_exceptions_pane(HWND pane) {
 }
 
 static void build_esv_pane(HWND pane) {
-    make_heading("Jagoomba Color Save Converter", 6, 2, 600, 22, pane);
-    make_label_muted("Scan SYSTEM\\SAVER for Jagoomba .esv archives and .sav files. "
+    make_heading("Goomba Color Save Converter", 6, 2, 600, 22, pane);
+    make_label_muted("Scan SYSTEM\\SAVER for Goomba .esv archives and .sav files. "
                      "ESV archives can contain multiple game saves. Extracted .sav "
                      "files are placed beside their source .esv; .sav files need matching "
                      "GB/GBC ROMs on the SD card to build an ESV archive. "

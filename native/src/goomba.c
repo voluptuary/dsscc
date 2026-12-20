@@ -640,12 +640,12 @@ static int archive_records(const uint8_t *data, size_t len, uint32_t *state_id_o
     *records_out = NULL;
     *records_len_out = 0;
     if (len < 4) {
-        set_err(errbuf, errbuf_size, "The file is too small to be a Jagoomba/Goomba save archive.");
+        set_err(errbuf, errbuf_size, "The file is too small to be a Goomba save archive.");
         return -1;
     }
     uint32_t state_id = get_u32le(data);
     if (state_id != 0x57A731D8u && state_id != 0x57A731D9u) {
-        set_err(errbuf, errbuf_size, "This is not a recognized Jagoomba/Goomba Color save archive.");
+        set_err(errbuf, errbuf_size, "This is not a recognized Goomba Color save archive.");
         return -1;
     }
     RecordSlice *records = NULL;
@@ -966,7 +966,7 @@ int dsscc_build_goomba_archive(const DssccGoombaSave *saves, size_t count,
     }
     if (len > GOOMBA_ARCHIVE_DATA_LIMIT) {
         free(archive);
-        set_err(errbuf, errbuf_size, "The selected saves exceed the space available in a Jagoomba/Goomba archive.");
+        set_err(errbuf, errbuf_size, "The selected saves exceed the space available in a Goomba archive.");
         return -1;
     }
     while (len < DSSCC_ARCHIVE_SIZE) {

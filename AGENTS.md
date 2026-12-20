@@ -2,7 +2,7 @@
 
 ## Repository purpose
 
-This repository contains DS Style Card Companion, a Windows desktop app for preparing artwork for DS Style kernels on EZ-FLASH OMEGA and OMEGA Definitive Edition. It builds GBA thumbnail packs, finds artwork for other supported systems, scans SD card ROM trees for custom art, and converts Jagoomba Color ESV and GB/GBC SAV files. The app does not download or modify ROMs. See `DS Style User Guide.pdf` for user-facing workflows and `CHANGELOG.md` for release history.
+This repository contains DS Style Card Companion, a Windows desktop app for preparing artwork for DS Style kernels on EZ-FLASH OMEGA and OMEGA Definitive Edition. It builds GBA thumbnail packs, finds artwork for other supported systems, scans SD card ROM trees for custom art, and converts Goomba Color ESV and GB/GBC SAV files. The app does not download or modify ROMs. See `DS Style User Guide.pdf` for user-facing workflows and `CHANGELOG.md` for release history.
 
 ## Start here
 

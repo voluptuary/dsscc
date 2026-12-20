@@ -189,7 +189,7 @@ class GoombaSaveConverterTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "recognized"):
             extract_goomba_saves(b"not an ESV archive")
 
-    def test_sav_matching_uses_rom_header_title_and_jagoomba_checksum(self):
+    def test_sav_matching_uses_rom_header_title_and_goomba_checksum(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             rom_path = root / "roms" / "Tetris DX (USA).gbc"

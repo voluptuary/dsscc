@@ -1,4 +1,4 @@
-"""Read and write Jagoomba/Goomba Color SRAM archives."""
+"""Read and write Goomba Color SRAM archives."""
 
 from __future__ import annotations
 
@@ -319,10 +319,10 @@ def _safe_filename(title: str) -> str:
 
 def _archive_records(data: bytes) -> tuple[int, list[bytes]]:
     if len(data) < 4:
-        raise ValueError("The file is too small to be a Jagoomba/Goomba save archive.")
+        raise ValueError("The file is too small to be a Goomba save archive.")
     state_id = struct.unpack_from("<I", data)[0]
     if state_id not in GOOMBA_STATE_IDS:
-        raise ValueError("This is not a recognized Jagoomba/Goomba Color save archive.")
+        raise ValueError("This is not a recognized Goomba Color save archive.")
 
     records = []
     offset = 4
@@ -410,7 +410,7 @@ def build_goomba_archive(
     archive.extend(b"\0\0\0\0\xff\xff\xff\xff")
     if len(archive) > ARCHIVE_DATA_LIMIT:
         raise ValueError(
-            "The selected saves exceed the space available in a Jagoomba/Goomba archive."
+            "The selected saves exceed the space available in a Goomba archive."
         )
     archive.extend(b"\0" * (ARCHIVE_SIZE - len(archive)))
     return bytes(archive)
@@ -502,7 +502,7 @@ def merge_goomba_archive(
 
 
 def rom_checksum(rom: bytes) -> int:
-    """Calculate Jagoomba Color's checksum for an ordinary, untrimmed GB/GBC ROM."""
+    """Calculate Goomba Color's checksum for an ordinary, untrimmed GB/GBC ROM."""
     if len(rom) < 0x4000:
         raise ValueError("The matching GB/GBC ROM is smaller than 16 KiB.")
     return sum(

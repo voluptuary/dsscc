@@ -92,7 +92,7 @@ from ezflash_gba_thumbs import (
 
 
 APP_NAME = "DS Style Card Companion"
-APP_VERSION = "2.1.1"
+APP_VERSION = "2.1.2"
 OUTPUT_FOLDER_NAME = "DS Style Card Companion Output"
 THUMBNAIL_PACKS_FOLDER_NAME = "Thumbnail Packs"
 CACHE_FOLDER_NAME = "DS Style Thumbnail Scraper Cache"
@@ -3231,6 +3231,55 @@ class ThumbnailScraperApp(tk.Tk):
             if int(scale.cget("length")) != width:
                 scale.configure(length=width)
 
+    def _build_crop_scale_rows(self, parent, sliders, command, preview_label):
+        """Build one horizontal crop slider per row in Move X/Move Y/Zoom order.
+
+        Each slider is kept exactly as wide as the preview box it adjusts so
+        every tab that shows crop controls renders them identically.
+        """
+        scales = []
+        for label, var, from_, to in sliders:
+            row = ttk.Frame(parent, style="Panel.TFrame")
+            row.pack(anchor="w", pady=(0, 6))
+            ttk.Label(row, text=label).pack(anchor="w")
+            scale = tk.Scale(
+                row,
+                variable=var,
+                from_=from_,
+                to=to,
+                resolution=0.05 if label == "Zoom" else 1,
+                orient="horizontal",
+                length=PREVIEW_PANEL_WIDTH,
+                bg="#1e1e23",
+                fg="#ece8f4",
+                troughcolor="#17171b",
+                activebackground="#4a3175",
+                highlightthickness=0,
+                command=command,
+            )
+            scale.pack(anchor="w")
+            scales.append(scale)
+        preview_label.bind(
+            "<Configure>",
+            lambda event: self._sync_crop_scale_widths(scales, event.width),
+            add="+",
+        )
+        return scales
+
+    def _build_preview_refresh_button(self, parent, command, preview_label):
+        """Refresh button kept exactly as wide as the preview box."""
+        holder = ttk.Frame(parent, style="Panel.TFrame")
+        holder.pack(anchor="w")
+        holder.pack_propagate(False)
+        button = ttk.Button(holder, text="Refresh Preview", command=command)
+        button.pack(fill="both", expand=True)
+
+        def sync(event):
+            holder.configure(width=max(1, event.width), height=max(1, button.winfo_reqheight()))
+
+        preview_label.bind("<Configure>", sync, add="+")
+        return button
+
     def _build_region_order_control(self, parent, scope: str = "build"):
         """Build one region-priority control with a tab-specific update policy."""
         frame = ttk.Frame(parent, style="Panel.TFrame")
@@ -3262,13 +3311,16 @@ class ThumbnailScraperApp(tk.Tk):
     def _build_rom_region_control(self, parent):
         frame = ttk.Frame(parent, style="Panel.TFrame")
         frame.pack(anchor="w", fill="x")
+        # Two even columns so the 2x2 checkboxes line up vertically.
+        frame.columnconfigure(0, weight=1, uniform="region")
+        frame.columnconfigure(1, weight=1, uniform="region")
         for index, region in enumerate(REGION_ORDER):
             ttk.Checkbutton(
                 frame,
                 text=region,
                 variable=self.rom_region_vars[region],
                 command=self.on_rom_region_change,
-            ).grid(row=index, column=0, sticky="w", pady=(0, 3))
+            ).grid(row=index // 2, column=index % 2, sticky="w", pady=(0, 3))
         return frame
 
     def _build_ui(self):
@@ -3278,16 +3330,12 @@ class ThumbnailScraperApp(tk.Tk):
         logo_paths = [
             self.base_dir / "chef.png",
             bundled_dir / "chef.png",
-            self.base_dir / "LogoBig.png",
-            bundled_dir / "LogoBig.png",
         ]
         logo_path = next((path for path in logo_paths if path.exists()), None)
         if logo_path:
             try:
-                # chef.png is the compact square header mark; the legacy logo is wide.
-                max_size = (64, 64) if logo_path.name == "chef.png" else (210, 78)
                 with Image.open(logo_path) as source:
-                    img = ImageOps.contain(source, max_size, Image.Resampling.LANCZOS)
+                    img = ImageOps.contain(source, (64, 64), Image.Resampling.LANCZOS)
                 self.logo_photo = ImageTk.PhotoImage(img)
                 tk.Label(header, image=self.logo_photo, bg="#131316").pack(side="left", padx=(0, 16))
             except OSError:
@@ -3314,9 +3362,9 @@ class ThumbnailScraperApp(tk.Tk):
         self.image_converter_tab = ttk.Frame(notebook, style="Panel.TFrame", padding=8)
         notebook.add(self.build_tab, text="GBA Pack")
         notebook.add(self.preview_tab, text="Search")
+        notebook.add(self.exceptions_tab, text="Exceptions")
         notebook.add(self.custom_tab, text="Custom Pack")
         notebook.add(self.media_tab, text="Other Media")
-        notebook.add(self.exceptions_tab, text="GBA Exceptions")
         notebook.add(self.image_converter_tab, text="Image Converter")
         notebook.add(self.esv_sav_tab, text="ESV <-> SAV")
         notebook.add(self.settings_tab, text="Settings")
@@ -3442,39 +3490,35 @@ class ThumbnailScraperApp(tk.Tk):
             font=("Segoe UI", 10),
         )
         self.build_preview_label.pack(anchor="w", pady=(10, 8))
-        self.build_preview_info = ttk.Label(
-            middle,
-            text="Change an artwork option or click Refresh Preview.",
-            style="Muted.TLabel",
-            wraplength=280,
+        self.build_refresh_button = self._build_preview_refresh_button(
+            middle, self.build_preview_search, self.build_preview_label
         )
-        self.build_preview_info.pack(anchor="w")
         self.build_preview_loading = ttk.Progressbar(middle, mode="indeterminate", length=180)
         self.build_preview_loading.pack(anchor="w", pady=(6, 0))
         self.build_preview_loading.pack_forget()
         self._build_preview_spinner_running = False
-        self.build_pack_crop_label = ttk.Label(middle, text="Preview Crop", style="Section.TLabel")
-        self.build_pack_crop_label.pack(anchor="w", pady=(16, 6))
-        for label, var, from_, to in (("Zoom", self.build_zoom_var, 1.0, 3.0), ("Move X", self.build_crop_x_var, -100, 100), ("Move Y", self.build_crop_y_var, -100, 100)):
-            ttk.Label(middle, text=label).pack(anchor="w")
-            tk.Scale(
-                middle,
-                variable=var,
-                from_=from_,
-                to=to,
-                resolution=0.05 if label == "Zoom" else 1,
-                orient="horizontal",
-                bg="#1e1e23",
-                fg="#ece8f4",
-                troughcolor="#17171b",
-                activebackground="#4a3175",
-                highlightthickness=0,
-                command=lambda _value: (
-                    self.update_build_preview(),
-                    self.ensure_build_preview_after_interaction(),
-                ),
-            ).pack(fill="x")
-        ttk.Button(middle, text="Refresh Preview", command=self.build_preview_search).pack(anchor="w", fill="x", pady=(10, 0))
+        self.build_pack_crop_label = ttk.Label(middle, text="Crop", style="Section.TLabel")
+        self.build_pack_crop_label.pack(anchor="w", pady=(14, 6))
+        self.build_crop_scales = self._build_crop_scale_rows(
+            middle,
+            (
+                ("Move X", self.build_crop_x_var, -100, 100),
+                ("Move Y", self.build_crop_y_var, -100, 100),
+                ("Zoom", self.build_zoom_var, 1.0, 3.0),
+            ),
+            lambda _value: (
+                self.update_build_preview(),
+                self.ensure_build_preview_after_interaction(),
+            ),
+            self.build_preview_label,
+        )
+        self.build_preview_info = ttk.Label(
+            middle,
+            text="",
+            style="Muted.TLabel",
+            wraplength=280,
+        )
+        self.build_preview_info.pack(anchor="w", pady=(6, 0))
 
         right = ttk.Frame(self.build_tab, style="Panel.TFrame")
         right.pack(side="left", fill="both", expand=True)
@@ -3583,28 +3627,27 @@ class ThumbnailScraperApp(tk.Tk):
         ttk.Button(controls, text="Use Local Image…", command=self.choose_preview_local).pack(fill="x", pady=(4, 0))
         self.add_to_custom_button = ttk.Button(controls, text="Add to Custom Pack", command=self.add_preview_to_custom)
         self.add_to_custom_button.pack(fill="x", pady=(4, 0))
-        self.add_exception_button = ttk.Button(controls, text="Add GBA Exception", command=self.add_exception)
+        self.add_exception_button = ttk.Button(controls, text="Add Exception", command=self.add_exception)
         self.add_exception_button.pack(fill="x", pady=(4, 0))
 
         preview = ttk.Frame(self.preview_tab, style="Panel.TFrame")
         preview.grid(row=0, column=1, sticky="nsew", padx=(0, 16))
         ttk.Label(preview, text="Preview", style="Section.TLabel").pack(anchor="w")
-        self.preview_label = tk.Label(preview, bg="#17171b", width=42, height=12)
-        self.preview_label.pack(pady=(12, 0), anchor="nw")
-        self.preview_info = ttk.Label(preview, text="", style="Muted.TLabel")
-        self.preview_info.pack(anchor="w", pady=(10, 0))
-        ttk.Label(preview, text="Crop", style="Section.TLabel").pack(anchor="w", pady=(16, 8))
-        crop_grid = ttk.Frame(preview, style="Panel.TFrame")
-        crop_grid.pack(fill="x", anchor="w")
-        for col, (label, var, from_, to) in enumerate((("Zoom", self.zoom_var, 1.0, 3.0), ("Move X", self.crop_x_var, -100, 100), ("Move Y", self.crop_y_var, -100, 100))):
-            box = ttk.Frame(crop_grid, style="Panel.TFrame")
-            box.grid(row=0, column=col, sticky="ew", padx=(0, 14))
-            crop_grid.columnconfigure(col, weight=1)
-            ttk.Label(box, text=label).pack(anchor="w")
-            tk.Scale(box, variable=var, from_=from_, to=to, resolution=0.05 if label == "Zoom" else 1, orient="horizontal", bg="#1e1e23", fg="#ece8f4", troughcolor="#17171b", activebackground="#4a3175", highlightthickness=0, command=lambda _v: self.update_preview()).pack(fill="x")
-        self.preview_loading = ttk.Progressbar(preview, mode="indeterminate", length=240)
-        self.preview_loading.pack(anchor="w", pady=(10, 0))
+        self.preview_label = tk.Label(
+            preview,
+            bg="#17171b",
+            fg="#a79fb8",
+            text="Preview will load when you search for artwork.",
+            width=42,
+            height=12,
+            font=("Segoe UI", 10),
+        )
+        self.preview_label.pack(pady=(10, 8), anchor="w")
+        self.preview_loading = ttk.Progressbar(preview, mode="indeterminate", length=180)
+        self.preview_loading.pack(anchor="w", pady=(6, 0))
         self.preview_loading.pack_forget()
+        self.preview_info = ttk.Label(preview, text="", style="Muted.TLabel", wraplength=PREVIEW_PANEL_WIDTH)
+        self.preview_info.pack(anchor="w", pady=(6, 0))
         results = ttk.Frame(self.preview_tab, style="Panel.TFrame", width=320)
         results.grid(row=0, column=2, sticky="nsew")
         results.grid_propagate(False)
@@ -3961,11 +4004,6 @@ class ThumbnailScraperApp(tk.Tk):
             width=20,
         )
         self.media_build_format_combo.pack(side="left")
-        ttk.Label(
-            media_footer,
-            text="Artwork packs are written like Custom Pack packs (IMGS/IMGS2, Mirrored or CUSTOM).",
-            style="Muted.TLabel",
-        ).pack(side="left", padx=(12, 0))
 
     def _sync_media_description_wrap(self, event):
         self.media_description_label.configure(wraplength=max(120, event.width - 40))
@@ -3975,6 +4013,11 @@ class ThumbnailScraperApp(tk.Tk):
 
     def _build_exceptions_tab(self):
         ttk.Label(self.exceptions_tab, text="Per-game Exceptions", style="Section.TLabel").pack(anchor="w")
+        ttk.Label(
+            self.exceptions_tab,
+            text="Pin a game's artwork source, size, or local image; these entries override normal matching.",
+            style="Muted.TLabel",
+        ).pack(anchor="w", pady=(5, 0))
         tree_box = tk.Frame(self.exceptions_tab, bg="#1e1e23", highlightthickness=0, bd=0)
         tree_box.pack(fill="both", expand=True, anchor="w", pady=(12, 8))
         tree_box.rowconfigure(0, weight=1)
@@ -3993,16 +4036,13 @@ class ThumbnailScraperApp(tk.Tk):
         ttk.Button(self.exceptions_tab, text="Remove Selected", command=self.remove_exception).pack(anchor="w", fill="x")
 
     def _build_esv_sav_tab(self):
-        ttk.Label(self.esv_sav_tab, text="Jagoomba Color Save Converter", style="Section.TLabel").pack(anchor="w")
+        ttk.Label(self.esv_sav_tab, text="Goomba Color Save Converter", style="Section.TLabel").pack(anchor="w")
         ttk.Label(
             self.esv_sav_tab,
             text=(
-                "Scan SYSTEM\\SAVER for Jagoomba .esv archives and .sav files. "
-                "ESV archives can contain multiple game saves. Extracted .sav files are placed "
-                "beside their source .esv; .sav files need matching GB/GBC ROMs "
-                "on the SD card to build an ESV archive. Existing archives are merged so other "
-                "saves and savestates are kept. Select the files you want to convert; for SAV → ESV, "
-                "you can also select one existing ESV archive to merge into."
+                "Scan SYSTEM\\SAVER for Goomba .esv archives and .sav files, then select what to convert. "
+                "Extracted saves are written beside their .esv; SAV → ESV needs matching GB/GBC ROMs on the SD card, "
+                "and existing archives are merged (you can also pick an ESV to merge into) so other saves and savestates are kept."
             ),
             style="Muted.TLabel",
             wraplength=900,
@@ -4518,11 +4558,11 @@ class ThumbnailScraperApp(tk.Tk):
             )
             selected_destination = filedialog.asksaveasfilename(
                 parent=self,
-                title="Save Jagoomba Color ESV",
+                title="Save Goomba Color ESV",
                 initialdir=str(sav_files[0].parent),
                 initialfile=default_esv_name,
                 defaultextension=".esv",
-                filetypes=[("Jagoomba Color saves", "*.esv")],
+                filetypes=[("Goomba Color saves", "*.esv")],
             )
             if not selected_destination:
                 return
